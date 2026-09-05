@@ -1,3 +1,10 @@
+# The kernel crate is the pure-Rust, Python-free decoupling of this engine —
+# see kernel/README.md. The pydantic-core package itself remains the PyO3
+# extension and is the workspace root.
+[workspace]
+members = ["kernel"]
+resolver = "3"
+
 [package]
 name = "pydantic-core"
 version = "2.48.0"
