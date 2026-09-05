@@ -1,0 +1,37 @@
+[package]
+name = "pydantic-core-kernel"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Pure-Rust kernel of pydantic-core: schema-driven validation and serialization with zero Python dependency"
+license = "MIT"
+
+# This crate is the Python-free decoupling of pydantic-core. It mirrors the
+# semantics of the parent `_pydantic_core` crate (same coercion rules, error
+# types, message templates and union scoring) but has no pyo3 dependency and
+# can therefore be used from any Rust project.
+#
+# See kernel/README.md for the architecture map and parity notes.
+
+[dependencies]
+# JSON parsing with identical semantics to the parent crate (order + duplicate
+# key preservation, arbitrary-precision ints, lax number parsing).
+jiter = "0.16"
+num-bigint = "0.4"
+num-traits = "0.2"
+serde = { version = "1", features = ["derive"] }
+# arbitrary_precision: keep parity with the parent crate for big integers.
+# preserve_order: schema field maps keep declaration order (like PyDict).
+serde_json = { version = "1", features = ["arbitrary_precision", "preserve_order"] }
+regex = "1"
+strum = "0.27"
+strum_macros = "0.27"
+speedate = "0.17"
+base64 = "0.22"
+hex = "0.4"
+ahash = "0.8"
+
+[dev-dependencies]
+# feature unification note: do NOT enable serde_json/preserve_order here — the
+# parent crate requires arbitrary_precision. Order-sensitive schema loading by
+# consumers should parse into ordered structures on the consumer side.

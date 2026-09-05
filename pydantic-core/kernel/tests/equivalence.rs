@@ -1,0 +1,800 @@
+//! Equivalence tests: expectations ported from the parent crate's Python test
+//! suite (`pydantic-core/tests/test_validators/*.py`) and the Rust semantics
+//! of `input_python.rs` / `input_json.rs`. Each case asserts the same value,
+//! error `type`, `loc`, `msg` and `ctx` the `_pydantic_core` extension
+//! produces for the equivalent schema and JSON input.
+
+use pydantic_core_kernel::{CompiledSchema, CoreSchema, LocItem, SerializeConfig, Value};
+use serde_json::json;
+
+/// Compile a schema from its JSON form — the same path consumers use when
+/// converting a Python `__pydantic_core_schema__` dict via `pythonize`.
+fn compile(schema_json: &serde_json::Value) -> CompiledSchema {
+    let schema: CoreSchema = serde_json::from_value(schema_json.clone())
+        .expect("schema should deserialize");
+    CompiledSchema::with_title(&schema, None, "Model").expect("schema should compile")
+}
+
+fn compile_titled(schema_json: &serde_json::Value, title: &str) -> CompiledSchema {
+    let schema: CoreSchema = serde_json::from_value(schema_json.clone())
+        .expect("schema should deserialize");
+    CompiledSchema::with_title(&schema, None, title).expect("schema should compile")
+}
+
+fn first_error(schema: &CompiledSchema, input: &[u8]) -> serde_json::Value {
+    let e = schema.validate_json(input).err().expect("expected validation failure");
+    let details = e.errors();
+    assert_eq!(details.len(), 1, "expected exactly one error, got {:?}", details);
+    serde_json::to_value(&details[0]).expect("serializable")
+}
+
+fn err_type(detail: &serde_json::Value) -> String {
+    detail["type"].as_str().expect("type").to_string()
+}
+
+fn err_msg(detail: &serde_json::Value) -> String {
+    detail["msg"].as_str().expect("msg").to_string()
+}
+
+// ---------------------------------------------------------------------------
+// str
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_str_basic() {
+    let schema = compile(&json!({"type": "str"}));
+    let v = schema.validate_json(b"\"foo\"").unwrap();
+    assert_eq!(v, Value::Str("foo".into()));
+}
+
+#[test]
+fn test_str_error() {
+    let schema = compile(&json!({"type": "str"}));
+    let d = first_error(&schema, b"123");
+    assert_eq!(err_type(&d), "string_type");
+    assert_eq!(err_msg(&d), "Input should be a valid string");
+    assert_eq!(d["input"], json!(123));
+}
+
+#[test]
+fn test_str_constrained_too_short_long() {
+    let schema = compile(&json!({"type": "str", "min_length": 5}));
+    let d = first_error(&schema, b"\"abc\"");
+    assert_eq!(err_type(&d), "string_too_short");
+    assert_eq!(err_msg(&d), "String should have at least 5 characters");
+    assert_eq!(d["ctx"], json!({"min_length": 5}));
+
+    let schema = compile(&json!({"type": "str", "max_length": 2}));
+    let d = first_error(&schema, b"\"abc\"");
+    assert_eq!(err_type(&d), "string_too_long");
+    assert_eq!(err_msg(&d), "String should have at most 2 characters");
+    // singular: min_length 1
+    let schema = compile(&json!({"type": "str", "min_length": 1}));
+    let d = first_error(&schema, b"\"\"");
+    assert_eq!(err_msg(&d), "String should have at least 1 character");
+}
+
+#[test]
+fn test_str_pattern() {
+    let schema = compile(&json!({"type": "str", "pattern": "^[a-z]+$"}));
+    let v = schema.validate_json(b"\"abc\"").unwrap();
+    assert_eq!(v, Value::Str("abc".into()));
+    let d = first_error(&schema, b"\"abC\"");
+    assert_eq!(err_type(&d), "string_pattern_mismatch");
+    assert_eq!(err_msg(&d), "String should match pattern '^[a-z]+$'");
+    assert_eq!(d["ctx"], json!({"pattern": "^[a-z]+$"}));
+}
+
+#[test]
+fn test_str_strip_and_case() {
+    let schema = compile(&json!({"type": "str", "strip_whitespace": true, "to_upper": true}));
+    let v = schema.validate_json(b"\"  foo  \"").unwrap();
+    assert_eq!(v, Value::Str("FOO".into()));
+}
+
+#[test]
+fn test_str_coerce_numbers() {
+    // no coercion by default
+    let schema = compile(&json!({"type": "str"}));
+    let d = first_error(&schema, b"123");
+    assert_eq!(err_type(&d), "string_type");
+    // coerce_numbers_to_str
+    let schema = compile(&json!({"type": "str", "coerce_numbers_to_str": true}));
+    let v = schema.validate_json(b"123").unwrap();
+    assert_eq!(v, Value::Str("123".into()));
+    // bools are never coerced to str
+    let d = first_error(&schema, b"true");
+    assert_eq!(err_type(&d), "string_type");
+}
+
+#[test]
+fn test_str_ascii_only() {
+    let schema = compile(&json!({"type": "str", "ascii_only": true}));
+    let d = first_error(&schema, "\"\u{e9}\"".as_bytes());
+    assert_eq!(err_type(&d), "string_not_ascii");
+    assert_eq!(err_msg(&d), "String should contain only ASCII characters");
+}
+
+// ---------------------------------------------------------------------------
+// int
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_int_basic_and_lax() {
+    let schema = compile(&json!({"type": "int"}));
+    assert_eq!(schema.validate_json(b"1").unwrap(), Value::Int(1i64.into()));
+    // lax: string coercion (matches pydantic lax mode on the JSON path)
+    assert_eq!(schema.validate_json(b"\"1\"").unwrap(), Value::Int(1i64.into()));
+    assert_eq!(schema.validate_json(b"\" 1 \"").unwrap(), Value::Int(1i64.into()));
+    assert_eq!(schema.validate_json(b"\"1_000\"").unwrap(), Value::Int(1000i64.into()));
+    assert_eq!(schema.validate_json(b"\"1.0\"").unwrap(), Value::Int(1i64.into()));
+    assert_eq!(schema.validate_json(b"true").unwrap(), Value::Int(1i64.into()));
+}
+
+#[test]
+fn test_int_errors() {
+    let schema = compile(&json!({"type": "int"}));
+    let d = first_error(&schema, b"\"abc\"");
+    assert_eq!(err_type(&d), "int_parsing");
+    assert_eq!(
+        err_msg(&d),
+        "Input should be a valid integer, unable to parse string as an integer"
+    );
+    let d = first_error(&schema, b"1.5");
+    assert_eq!(err_type(&d), "int_from_float");
+    assert_eq!(err_msg(&d), "Input should be a valid integer, got a number with a fractional part");
+    let d = first_error(&schema, b"\"1.5\"");
+    assert_eq!(err_type(&d), "int_parsing");
+    let d = first_error(&schema, b"null");
+    assert_eq!(err_type(&d), "int_type");
+    assert_eq!(err_msg(&d), "Input should be a valid integer");
+}
+
+#[test]
+fn test_int_strict() {
+    let schema = compile(&json!({"type": "int", "strict": true}));
+    assert_eq!(schema.validate_json(b"1").unwrap(), Value::Int(1i64.into()));
+    let d = first_error(&schema, b"\"1\"");
+    assert_eq!(err_type(&d), "int_type");
+    let d = first_error(&schema, b"true");
+    assert_eq!(err_type(&d), "int_type");
+}
+
+#[test]
+fn test_int_constrained() {
+    let schema = compile(&json!({"type": "int", "ge": 18}));
+    let d = first_error(&schema, b"17");
+    assert_eq!(err_type(&d), "greater_than_equal");
+    assert_eq!(err_msg(&d), "Input should be greater than or equal to 18");
+    assert_eq!(d["ctx"], json!({"ge": 18}));
+
+    let schema = compile(&json!({"type": "int", "le": 10}));
+    let d = first_error(&schema, b"11");
+    assert_eq!(err_type(&d), "less_than_equal");
+
+    let schema = compile(&json!({"type": "int", "gt": 0}));
+    let d = first_error(&schema, b"0");
+    assert_eq!(err_type(&d), "greater_than");
+
+    let schema = compile(&json!({"type": "int", "lt": 0}));
+    let d = first_error(&schema, b"0");
+    assert_eq!(err_type(&d), "less_than");
+
+    let schema = compile(&json!({"type": "int", "multiple_of": 7}));
+    let d = first_error(&schema, b"10");
+    assert_eq!(err_type(&d), "multiple_of");
+    assert_eq!(err_msg(&d), "Input should be a multiple of 7");
+
+    // passing constraint
+    let schema = compile(&json!({"type": "int", "ge": 18, "le": 100}));
+    assert_eq!(schema.validate_json(b"42").unwrap(), Value::Int(42i64.into()));
+}
+
+// ---------------------------------------------------------------------------
+// float
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_float_basic() {
+    let schema = compile(&json!({"type": "float"}));
+    assert_eq!(schema.validate_json(b"1.5").unwrap(), Value::Float(1.5));
+    assert_eq!(schema.validate_json(b"1").unwrap(), Value::Float(1.0));
+    assert_eq!(schema.validate_json(b"\"1.5\"").unwrap(), Value::Float(1.5));
+    let d = first_error(&schema, b"\"abc\"");
+    assert_eq!(err_type(&d), "float_parsing");
+}
+
+#[test]
+fn test_float_inf_nan() {
+    // raw Infinity/NaN are not valid JSON - jiter (pydantic's parser)
+    // rejects them at parse time, like SchemaValidator.validate_json upstream
+    let schema = compile(&json!({"type": "float"}));
+    let d = first_error(&schema, b"Infinity");
+    assert_eq!(err_type(&d), "json_invalid");
+    // allow_inf_nan governs float VALUES (the native path)
+    let strict_schema = compile(&json!({"type": "float"}));
+    let e = strict_schema
+        .validate_value(&Value::Float(f64::INFINITY))
+        .err()
+        .unwrap();
+    assert_eq!(e.errors()[0].r#type, "finite_number");
+    let schema = compile(&json!({"type": "float", "allow_inf_nan": true}));
+    let v = schema.validate_value(&Value::Float(f64::INFINITY)).unwrap();
+    assert!(matches!(v, Value::Float(f) if f.is_infinite()));
+}
+
+// ---------------------------------------------------------------------------
+// bool / none
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_bool_lax() {
+    let schema = compile(&json!({"type": "bool"}));
+    assert_eq!(schema.validate_json(b"true").unwrap(), Value::Bool(true));
+    assert_eq!(schema.validate_json(b"\"true\"").unwrap(), Value::Bool(true));
+    assert_eq!(schema.validate_json(b"\"Yes\"").unwrap(), Value::Bool(true));
+    assert_eq!(schema.validate_json(b"\"off\"").unwrap(), Value::Bool(false));
+    assert_eq!(schema.validate_json(b"1").unwrap(), Value::Bool(true));
+    assert_eq!(schema.validate_json(b"0").unwrap(), Value::Bool(false));
+    let d = first_error(&schema, b"2");
+    assert_eq!(err_type(&d), "bool_parsing");
+    assert_eq!(err_msg(&d), "Input should be a valid boolean, unable to interpret input");
+}
+
+#[test]
+fn test_bool_strict() {
+    let schema = compile(&json!({"type": "bool", "strict": true}));
+    assert_eq!(schema.validate_json(b"true").unwrap(), Value::Bool(true));
+    let d = first_error(&schema, b"1");
+    assert_eq!(err_type(&d), "bool_type");
+    assert_eq!(err_msg(&d), "Input should be a valid boolean");
+}
+
+#[test]
+fn test_none() {
+    let schema = compile(&json!({"type": "none"}));
+    assert_eq!(schema.validate_json(b"null").unwrap(), Value::Null);
+    let d = first_error(&schema, b"1");
+    assert_eq!(err_type(&d), "none_required");
+    // JSON template override
+    assert_eq!(err_msg(&d), "Input should be null");
+}
+
+// ---------------------------------------------------------------------------
+// bytes
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_bytes_utf8_and_base64() {
+    let schema = compile(&json!({"type": "bytes"}));
+    let v = schema.validate_json(b"\"foo\"").unwrap();
+    assert_eq!(v, Value::Bytes(b"foo".to_vec()));
+
+    let schema = compile(&json!({"type": "bytes", "mode": "base64"}));
+    let v = schema.validate_json(b"\"aGVsbG8=\"").unwrap();
+    assert_eq!(v, Value::Bytes(b"hello".to_vec()));
+    let d = first_error(&schema, b"\"not!base64\"");
+    assert_eq!(err_type(&d), "bytes_invalid_encoding");
+}
+
+// ---------------------------------------------------------------------------
+// list / set
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_list_items_and_loc() {
+    let schema = compile(&json!({"type": "list", "items_schema": {"type": "int"}}));
+    let v = schema.validate_json(b"[1, \"2\", 3]").unwrap();
+    assert_eq!(v, Value::Array(vec![Value::Int(1i64.into()), Value::Int(2i64.into()), Value::Int(3i64.into())]));
+
+    let e = schema.validate_json(b"[1, \"a\"]").err().unwrap();
+    let details = e.errors();
+    assert_eq!(details.len(), 1);
+    assert_eq!(details[0].r#type, "int_parsing");
+    assert_eq!(details[0].loc, vec![LocItem::I(1)]);
+}
+
+#[test]
+fn test_list_length() {
+    let schema = compile(&json!({"type": "list", "items_schema": {"type": "int"}, "min_length": 3}));
+    let d = first_error(&schema, b"[1, 2]");
+    assert_eq!(err_type(&d), "too_short");
+    assert_eq!(
+        err_msg(&d),
+        "List should have at least 3 items after validation, not 2"
+    );
+    assert_eq!(d["ctx"], json!({"field_type": "List", "min_length": 3, "actual_length": 2}));
+}
+
+#[test]
+fn test_list_type_error() {
+    let schema = compile(&json!({"type": "list"}));
+    let d = first_error(&schema, b"123");
+    assert_eq!(err_type(&d), "list_type");
+    // JSON template override
+    assert_eq!(err_msg(&d), "Input should be a valid array");
+}
+
+#[test]
+fn test_set_dedup() {
+    let schema = compile(&json!({"type": "set", "items_schema": {"type": "int"}}));
+    let v = schema.validate_json(b"[1, 2, 1]").unwrap();
+    assert_eq!(v, Value::Array(vec![Value::Int(1i64.into()), Value::Int(2i64.into())]));
+}
+
+// ---------------------------------------------------------------------------
+// dict
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_dict_basic() {
+    let schema = compile(&json!({
+        "type": "dict",
+        "keys_schema": {"type": "str"},
+        "values_schema": {"type": "int"},
+    }));
+    let v = schema.validate_json(b"{\"a\": 1, \"b\": \"2\"}").unwrap();
+    assert_eq!(v.get("a"), Some(&Value::Int(1i64.into())));
+    assert_eq!(v.get("b"), Some(&Value::Int(2i64.into())));
+
+    let e = schema.validate_json(b"{\"a\": \"x\"}").err().unwrap();
+    assert_eq!(e.errors()[0].r#type, "int_parsing");
+    assert_eq!(e.errors()[0].loc, vec![LocItem::S("a".into())]);
+}
+
+// ---------------------------------------------------------------------------
+// literal / enum
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_literal() {
+    let schema = compile(&json!({"type": "literal", "expected": ["a", "b"]}));
+    assert_eq!(schema.validate_json(b"\"a\"").unwrap(), Value::Str("a".into()));
+    let d = first_error(&schema, b"\"c\"");
+    assert_eq!(err_type(&d), "literal_error");
+    assert_eq!(err_msg(&d), "Input should be 'a' or 'b'");
+
+    let schema = compile(&json!({"type": "literal", "expected": ["a", "b", "c"]}));
+    let d = first_error(&schema, b"\"d\"");
+    assert_eq!(err_msg(&d), "Input should be 'a', 'b' or 'c'");
+}
+
+#[test]
+fn test_enum() {
+    let schema = compile(&json!({"type": "enum", "members": ["red", "green"]}));
+    let v = schema.validate_json(b"\"red\"").unwrap();
+    assert_eq!(v, Value::Str("red".into()));
+    let d = first_error(&schema, b"\"blue\"");
+    assert_eq!(err_type(&d), "enum");
+    assert_eq!(err_msg(&d), "Input should be 'red' or 'green'");
+}
+
+// ---------------------------------------------------------------------------
+// nullable / optional (with-default)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_nullable() {
+    let schema = compile(&json!({"type": "nullable", "schema": {"type": "int"}}));
+    assert_eq!(schema.validate_json(b"null").unwrap(), Value::Null);
+    assert_eq!(schema.validate_json(b"5").unwrap(), Value::Int(5i64.into()));
+    let d = first_error(&schema, b"\"x\"");
+    assert_eq!(err_type(&d), "int_parsing");
+}
+
+// ---------------------------------------------------------------------------
+// typed-dict / model
+// ---------------------------------------------------------------------------
+
+fn user_schema() -> serde_json::Value {
+    // the shape pydantic generates for a BaseModel with an optional field:
+    // config on the model, inner model-fields; optional fields are wrapped
+    // in with-default
+    json!({
+        "type": "model",
+        "name": "User",
+        "config": {"extra_behavior": "ignore"},
+        "schema": {
+            "type": "model-fields",
+            "fields": {
+                "name": {"type": "str"},
+                "age": {"type": "with-default", "default": null, "schema": {"type": "int"}},
+            },
+        },
+    })
+}
+
+#[test]
+fn test_model_basic() {
+    let schema = compile(&user_schema());
+    let v = schema.validate_json(b"{\"name\": \"John\", \"age\": \"23\"}").unwrap();
+    // field order follows schema order; lax coercion of "23"
+    assert_eq!(v, Value::Object(vec![
+        ("name".into(), Value::Str("John".into())),
+        ("age".into(), Value::Int(23i64.into())),
+    ]));
+}
+
+#[test]
+fn test_model_missing_field() {
+    let schema = compile_titled(&user_schema(), "User");
+    let e = schema.validate_json(b"{\"age\": 1}").err().unwrap();
+    let details = e.errors();
+    assert_eq!(details.len(), 1);
+    assert_eq!(details[0].r#type, "missing");
+    assert_eq!(details[0].msg, "Field required");
+    assert_eq!(details[0].loc, vec![LocItem::S("name".into())]);
+}
+
+#[test]
+fn test_model_wrong_type() {
+    let schema = compile_titled(&user_schema(), "User");
+    let d = first_error(&schema, b"123");
+    assert_eq!(err_type(&d), "model_type");
+    // JSON template for ModelType
+    assert_eq!(err_msg(&d), "Input should be an object");
+}
+
+#[test]
+fn test_model_display_matches_pydantic() {
+    let schema = compile_titled(&user_schema(), "User");
+    let e = schema.validate_json(b"{\"name\": 123}").err().unwrap();
+    let display = e.display_string();
+    assert_eq!(
+        display,
+        "1 validation error for User\nname\n  Input should be a valid string \
+         [type=string_type, input_value=123, input_type=int]"
+    );
+}
+
+#[test]
+fn test_model_extra_forbid() {
+    let schema = compile(&json!({
+        "type": "model",
+        "name": "User",
+        "config": {"extra_behavior": "forbid"},
+        "schema": {
+            "type": "model-fields",
+            "fields": {"name": {"type": "str"}},
+        },
+    }));
+    let e = schema.validate_json(b"{\"name\": \"x\", \"extra_key\": 1}").err().unwrap();
+    let details = e.errors();
+    assert_eq!(details[0].r#type, "extra_forbidden");
+    assert_eq!(details[0].msg, "Extra inputs are not permitted");
+    assert_eq!(details[0].loc, vec![LocItem::S("extra_key".into())]);
+    // input_value of the extra error is the extra value (mirrors upstream)
+    assert_eq!(details[0].input, Some(Value::Int(1i64.into())));
+}
+
+#[test]
+fn test_model_extra_allow() {
+    let schema = compile(&json!({
+        "type": "model",
+        "name": "User",
+        "config": {"extra_behavior": "allow"},
+        "schema": {
+            "type": "model-fields",
+            "fields": {"name": {"type": "str"}},
+        },
+    }));
+    let v = schema.validate_json(b"{\"name\": \"x\", \"other\": \"y\"}").unwrap();
+    assert_eq!(v.get("other"), Some(&Value::Str("y".into())));
+}
+
+#[test]
+fn test_model_alias() {
+    let schema = compile(&json!({
+        "type": "model",
+        "name": "User",
+        "schema": {
+            "type": "typed-dict",
+            "cls_name": "User",
+            "fields": {
+                "user_name": {"schema": {"type": "str"}, "required": true, "validation_alias": "userName"},
+            },
+        },
+    }));
+    let v = schema.validate_json(b"{\"userName\": \"x\"}").unwrap();
+    // output uses the field name, not the alias
+    assert_eq!(v.get("user_name"), Some(&Value::Str("x".into())));
+    // errors point at the alias when loc_by_alias is true (default)
+    let e = schema.validate_json(b"{}").err().unwrap();
+    assert_eq!(e.errors()[0].loc, vec![LocItem::S("userName".into())]);
+}
+
+#[test]
+fn test_model_default_value() {
+    let schema = compile(&json!({
+        "type": "model",
+        "name": "User",
+        "schema": {
+            "type": "typed-dict",
+            "cls_name": "User",
+            "fields": {
+                "name": {"schema": {"type": "str"}, "required": true},
+                "age": {
+                    "schema": {"type": "with-default", "default": 0, "schema": {"type": "int"}},
+                    "required": false,
+                },
+            },
+        },
+    }));
+    let v = schema.validate_json(b"{\"name\": \"x\"}").unwrap();
+    assert_eq!(v.get("age"), Some(&Value::Int(0i64.into())));
+}
+
+#[test]
+fn test_multiple_errors_and_url() {
+    let schema = compile_titled(&user_schema(), "User");
+    let e = schema.validate_json(b"{}").err().unwrap();
+    let details = e.errors();
+    assert_eq!(details.len(), 1); // age is optional; only name is missing
+    assert_eq!(details[0].url, Some("https://errors.pydantic.dev/2/v/missing".into()));
+
+    let schema = compile_titled(&json!({
+        "type": "model",
+        "name": "User",
+        "schema": {
+            "type": "model-fields",
+            "fields": {
+                "a": {"type": "int"},
+                "b": {"type": "str"},
+            },
+        },
+    }), "User");
+    let e = schema.validate_json(b"{\"a\": \"x\", \"b\": 1}").err().unwrap();
+    let details = e.errors();
+    assert_eq!(details.len(), 2);
+    assert_eq!(details[0].r#type, "int_parsing");
+    assert_eq!(details[1].r#type, "string_type");
+    let display = e.display_string();
+    assert!(display.starts_with("2 validation errors for User\n"));
+}
+
+// ---------------------------------------------------------------------------
+// union (smart scoring)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_union_smart_lax_vs_strict() {
+    // int | str with JSON string "1": int is lax, str is strict → str wins
+    let schema = compile(&json!({"type": "union", "choices": [{"type": "int"}, {"type": "str"}]}));
+    let v = schema.validate_json(b"\"1\"").unwrap();
+    assert_eq!(v, Value::Str("1".into()));
+    // a real int goes to int
+    let v = schema.validate_json(b"1").unwrap();
+    assert_eq!(v, Value::Int(1i64.into()));
+}
+
+#[test]
+fn test_union_exact_wins() {
+    // bool | int: `true` is exact for bool, lax for int → bool wins
+    let schema = compile(&json!({"type": "union", "choices": [{"type": "bool"}, {"type": "int"}]}));
+    let v = schema.validate_json(b"true").unwrap();
+    assert_eq!(v, Value::Bool(true));
+}
+
+#[test]
+fn test_union_fields_set_count() {
+    // two models: the one that matches more fields wins
+    let schema = compile(&json!({
+        "type": "union",
+        "choices": [
+            {"type": "model", "name": "A", "schema": {"type": "typed-dict", "cls_name": "A", "fields": {
+                "a": {"schema": {"type": "int"}, "required": true},
+            }}},
+            {"type": "model", "name": "B", "schema": {"type": "typed-dict", "cls_name": "B", "fields": {
+                "a": {"schema": {"type": "int"}, "required": true},
+                "b": {"schema": {"type": "int"}, "required": true},
+            }}},
+        ],
+    }));
+    // input matches both schemas' required fields, but B sets more fields
+    let v = schema.validate_json(b"{\"a\": 1, \"b\": 2}").unwrap();
+    assert_eq!(v.get("b"), Some(&Value::Int(2i64.into())));
+}
+
+#[test]
+fn test_union_left_to_right() {
+    let schema = compile(&json!({
+        "type": "union",
+        "mode": "left-to-right",
+        "choices": [{"type": "int"}, {"type": "str"}],
+    }));
+    let v = schema.validate_json(b"\"1\"").unwrap();
+    assert_eq!(v, Value::Int(1i64.into()));
+}
+
+#[test]
+fn test_union_error_labels() {
+    let schema = compile(&json!({
+        "type": "union",
+        "choices": [{"type": "int"}, {"type": "bool"}],
+    }));
+    let e = schema.validate_json(b"\"abc\"").err().unwrap();
+    let details = e.errors();
+    assert_eq!(details.len(), 2);
+    assert_eq!(details[0].loc, vec![LocItem::S("int".into())]);
+    assert_eq!(details[1].loc, vec![LocItem::S("bool".into())]);
+}
+
+// ---------------------------------------------------------------------------
+// tagged union
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_tagged_union() {
+    let schema = compile(&json!({
+        "type": "tagged-union",
+        "discriminator": "kind",
+        "choices": {
+            "cat": {"type": "model", "name": "Cat", "schema": {"type": "typed-dict", "cls_name": "Cat", "fields": {
+                "kind": {"schema": {"type": "literal", "expected": ["cat"]}, "required": true},
+                "meows": {"schema": {"type": "int"}, "required": true},
+            }}},
+            "dog": {"type": "model", "name": "Dog", "schema": {"type": "typed-dict", "cls_name": "Dog", "fields": {
+                "kind": {"schema": {"type": "literal", "expected": ["dog"]}, "required": true},
+                "barks": {"schema": {"type": "int"}, "required": true},
+            }}},
+        },
+    }));
+    let v = schema.validate_json(b"{\"kind\": \"dog\", \"barks\": 3}").unwrap();
+    assert_eq!(v.get("barks"), Some(&Value::Int(3i64.into())));
+
+    let d = first_error(&schema, b"{\"kind\": \"fish\", \"x\": 1}");
+    assert_eq!(err_type(&d), "union_tag_invalid");
+    assert_eq!(
+        err_msg(&d),
+        "Input tag 'fish' found using 'kind' does not match any of the expected tags: 'cat', 'dog'"
+    );
+
+    let d = first_error(&schema, b"{\"meows\": 1}");
+    assert_eq!(err_type(&d), "union_tag_not_found");
+    assert_eq!(err_msg(&d), "Unable to extract tag using discriminator 'kind'");
+}
+
+// ---------------------------------------------------------------------------
+// temporal
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_date_and_datetime() {
+    let schema = compile(&json!({"type": "date"}));
+    let v = schema.validate_json(b"\"2020-01-01\"").unwrap();
+    assert!(matches!(v, Value::Date(d) if d.to_string() == "2020-01-01"));
+    // upstream retypes the datetime-parse error (date.rs::date_from_datetime)
+    let d = first_error(&schema, b"\"not-a-date\"");
+    assert_eq!(err_type(&d), "date_from_datetime_parsing");
+
+    let schema = compile(&json!({"type": "datetime"}));
+    let v = schema.validate_json(b"\"2020-01-01T12:30:00Z\"").unwrap();
+    assert!(matches!(v, Value::DateTime(_)));
+    let d = first_error(&schema, b"123");
+    assert_eq!(err_type(&d), "datetime_type");
+}
+
+// ---------------------------------------------------------------------------
+// definitions / recursion
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_recursive_model() {
+    let schema = compile(&json!({
+        "type": "definitions",
+        "definitions": {
+            "node": {
+                "type": "model",
+                "name": "Node",
+                "schema": {"type": "typed-dict", "cls_name": "Node", "fields": {
+                    "value": {"schema": {"type": "int"}, "required": true},
+                    "next": {"schema": {
+                        "type": "nullable",
+                        "schema": {"type": "definition-ref", "schema_ref": "node"},
+                    }, "required": false},
+                }},
+            },
+        },
+        "schema": {"type": "definition-ref", "schema_ref": "node"},
+    }));
+    let v = schema
+        .validate_json(b"{\"value\": 1, \"next\": {\"value\": 2, \"next\": null}}")
+        .unwrap();
+    assert_eq!(v.get("value"), Some(&Value::Int(1i64.into())));
+    let next = v.get("next").unwrap();
+    assert_eq!(next.get("value"), Some(&Value::Int(2i64.into())));
+}
+
+// ---------------------------------------------------------------------------
+// serialization
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_serialize_model_json() {
+    let schema = compile_titled(&user_schema(), "User");
+    let v = schema.validate_json(b"{\"name\": \"John\", \"age\": 23}").unwrap();
+    let out = schema.serialize_json(&v, &SerializeConfig::default()).unwrap();
+    assert_eq!(out, r#"{"name":"John","age":23}"#);
+
+    // exclude_none
+    let v = schema.validate_json(b"{\"name\": \"John\"}").unwrap();
+    let out = schema
+        .serialize_json(&v, &SerializeConfig { by_alias: false, exclude_none: true })
+        .unwrap();
+    assert_eq!(out, r#"{"name":"John"}"#);
+}
+
+// ---------------------------------------------------------------------------
+// schema-from-JSON (the pythonize path)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_schema_from_json_document() {
+    // exercises CoreSchema's Deserialize impl end-to-end, including ordered
+    // fields maps and nested schemas
+    let doc = json!({
+        "type": "model",
+        "name": "Order",
+        "config": {"extra_behavior": "forbid"},
+        "schema": {
+            "type": "model-fields",
+            "fields": {
+                "id": {"type": "int", "ge": 1},
+                "status": {"type": "literal", "expected": ["open", "closed"]},
+                "tags": {"type": "list", "items_schema": {"type": "str"}},
+                "note": {"type": "with-default", "default": null, "schema": {"type": "str"}},
+            },
+        },
+    });
+    let schema = compile_titled(&doc, "Order");
+    let v = schema
+        .validate_json(b"{\"id\": 1, \"status\": \"open\", \"tags\": [\"a\"]}")
+        .unwrap();
+    assert_eq!(v.get("note"), Some(&Value::Null));
+
+    let e = schema.validate_json(b"{\"id\": 0, \"status\": \"open\"}").err().unwrap();
+    assert_eq!(e.errors()[0].r#type, "greater_than_equal");
+    assert_eq!(e.errors()[0].loc, vec![LocItem::S("id".into())]);
+}
+
+#[test]
+fn test_unsupported_function_validator_fails_at_build() {
+    let doc = json!({
+        "type": "function-before",
+        "function": null,
+        "schema": {"type": "str"},
+    });
+    let schema: CoreSchema = serde_json::from_value(doc).unwrap();
+    let result = CompiledSchema::with_title(&schema, None, "M");
+    assert!(result.is_err());
+    assert!(result.err().unwrap().to_string().contains("function validators"));
+}
+
+// ---------------------------------------------------------------------------
+// used-key semantics: an alias match does NOT mark the field name as used,
+// so when both are present the field name is "extra" (upstream used_keys)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn test_alias_and_name_both_present_is_extra() {
+    let schema = compile_titled(&json!({
+        "type": "model",
+        "name": "User",
+        "config": {"extra_behavior": "forbid", "validate_by_name": true},
+        "schema": {
+            "type": "typed-dict",
+            "cls_name": "User",
+            "config": {"extra_behavior": "forbid", "validate_by_name": true},
+            "fields": {
+                "user_name": {"schema": {"type": "str"}, "required": true, "validation_alias": "userName"},
+            },
+        },
+    }), "User");
+    let e = schema.validate_json(b"{\"userName\": \"a\", \"user_name\": \"b\"}").err().unwrap();
+    let details = e.errors();
+    assert_eq!(details[0].r#type, "extra_forbidden");
+    assert_eq!(details[0].loc, vec![LocItem::S("user_name".into())]);
+    // alias alone is fine, name alone is fine (validate_by_name)
+    assert!(schema.validate_json(b"{\"userName\": \"a\"}").is_ok());
+    assert!(schema.validate_json(b"{\"user_name\": \"a\"}").is_ok());
+}
