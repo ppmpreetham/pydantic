@@ -4,6 +4,8 @@ use crate::error::{ErrorType, ValError, ValResult};
 use crate::state::ValidationState;
 use crate::value::{Int, Value, python_repr};
 
+use num_traits::FromPrimitive;
+
 use super::Validator;
 
 /// Port of `expected_repr`: `a`, `a or b`, `a, b or c`.
@@ -105,29 +107,40 @@ impl EnumValidator {
     }
 }
 
+/// Python `==` between an enum member's value and an input, which pydantic's enum lookup uses:
+/// a bool or a float also equals an int of the same value (`True == 1`, `1.0 == 1`).
+fn python_equal(member: &Value, input: &Value) -> bool {
+    match (member, input) {
+        (Value::Str(member), Value::Str(input)) => member == input,
+        (Value::Float(member), Value::Float(input)) => member == input,
+        (Value::Float(float), other) | (other, Value::Float(float)) => {
+            integer(other).is_some_and(|int| float_equals_int(*float, &int))
+        }
+        (member, input) => match (integer(member), integer(input)) {
+            (Some(member), Some(input)) => member.cmp_to(&input).is_eq(),
+            _ => false,
+        },
+    }
+}
+
+/// A bool or an int as the integer Python compares it as.
+fn integer(value: &Value) -> Option<Int> {
+    match value {
+        Value::Bool(flag) => Some(Int::I64(i64::from(*flag))),
+        Value::Int(int) => Some(int.clone()),
+        _ => None,
+    }
+}
+
+/// Exact, like Python: a float equals an int only when it is integral and has the same value.
+fn float_equals_int(float: f64, int: &Int) -> bool {
+    float.fract() == 0.0 && num_bigint::BigInt::from_f64(float).is_some_and(|whole| whole == int.as_bigint())
+}
+
 impl Validator for EnumValidator {
     fn validate(&self, input: &Value, _state: &mut ValidationState) -> ValResult<Value> {
-        let matched = match input {
-            Value::Bool(b) => self.members.iter().any(|m| matches!(m, Value::Bool(mb) if mb == b)),
-            Value::Int(i) => self
-                .members
-                .iter()
-                .any(|m| matches!(m, Value::Int(mi) if mi.cmp_to(i) == std::cmp::Ordering::Equal)),
-            Value::Str(s) => self.members.iter().any(|m| matches!(m, Value::Str(ms) if ms == s)),
-            _ => false,
-        };
-        if matched {
-            // mirror: the enum member (its value) is the output
-            let member = self
-                .members
-                .iter()
-                .find(|m| match (m, input) {
-                    (Value::Bool(mb), Value::Bool(ib)) => mb == ib,
-                    (Value::Int(mi), Value::Int(ii)) => mi.cmp_to(ii) == std::cmp::Ordering::Equal,
-                    (Value::Str(ms), Value::Str(is)) => ms == is,
-                    _ => false,
-                })
-                .expect("matched member must exist");
+        // mirror: the first member equal to the input (its value) is the output
+        if let Some(member) = self.members.iter().find(|member| python_equal(member, input)) {
             Ok(member.clone())
         } else {
             Err(ValError::new(

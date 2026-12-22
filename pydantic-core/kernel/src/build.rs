@@ -210,12 +210,14 @@ pub fn build_validator(
             default,
             validate_default,
             omit_on_error,
+            ..
         }
         | CoreSchema::Default {
             schema,
             default,
             validate_default,
             omit_on_error,
+            ..
         } => KValidator::WithDefault(Box::new(with_default::WithDefaultValidator {
             validator: match schema {
                 Some(s) => Some(build_validator(s, config, definitions)?),
@@ -230,13 +232,24 @@ pub fn build_validator(
             config: own_config,
             fields,
             extras_schema,
-        } => KValidator::TypedDict(Box::new(build_typed_dict(
-            cls_name.as_deref(),
-            own_config.as_ref(),
-            fields,
-            extras_schema.as_deref(),
-            definitions,
-        )?)),
+            extra_behavior,
+        } => {
+            // a typed dict returns its defaults as they are, so the kernel must be able to build them
+            if let Some(field) = fields.iter().find(|field| has_python_default(&field.schema)) {
+                return Err(SchemaError(format!(
+                    "typed-dict field '{}' has a default built in Python",
+                    field.name
+                )));
+            }
+            KValidator::TypedDict(Box::new(build_typed_dict(
+                cls_name.as_deref(),
+                own_config.as_ref(),
+                *extra_behavior,
+                fields,
+                extras_schema.as_deref(),
+                definitions,
+            )?))
+        }
         CoreSchema::ModelFields { fields, extras_schema } => {
             // pydantic >= 2.12 wraps each field in a `model-field` node (which
             // may carry a validation_alias); requiredness: a bare field is
@@ -267,9 +280,11 @@ pub fn build_validator(
                     },
                 })
                 .collect();
+            // a missing model field is left out, and the caller builds its default
             KValidator::TypedDict(Box::new(build_typed_dict(
                 None,
                 config,
+                None,
                 &td_fields,
                 extras_schema.as_deref(),
                 definitions,
@@ -421,6 +436,21 @@ pub fn build_validator(
     Ok(Arc::new(validator))
 }
 
+/// Whether a field's default is built in Python: a `default_factory`, or a default with no JSON
+/// form, which the caller marks the same way.
+fn has_python_default(schema: &CoreSchema) -> bool {
+    matches!(
+        schema,
+        CoreSchema::WithDefault {
+            default_factory: Some(_),
+            ..
+        } | CoreSchema::Default {
+            default_factory: Some(_),
+            ..
+        }
+    )
+}
+
 /// Fails the build for a temporal schema with a constraint the kernel does not check.
 fn refuse_temporal_constraints(
     schema_type: &str,
@@ -438,11 +468,14 @@ fn refuse_temporal_constraints(
 fn build_typed_dict(
     cls_name: Option<&str>,
     config: Option<&CoreConfig>,
+    extra_behavior: Option<ExtraBehavior>,
     fields: &[TypedDictField],
     extras_schema: Option<&CoreSchema>,
     definitions: &mut DefinitionsBuilder<Arc<KValidator>>,
 ) -> SchemaResult<typed_dict::TypedDictValidator> {
-    let extra_behavior = config.and_then(|c| c.extra_behavior).unwrap_or(ExtraBehavior::Ignore);
+    let extra_behavior = extra_behavior
+        .or_else(|| config.and_then(|c| c.extra_behavior))
+        .unwrap_or(ExtraBehavior::Ignore);
     let extras_validator = match (extras_schema, extra_behavior) {
         (Some(s), ExtraBehavior::Allow) => Some(build_validator(s, config, definitions)?),
         (Some(_), _) => {

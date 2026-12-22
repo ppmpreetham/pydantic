@@ -14,8 +14,8 @@ license = "MIT"
 # See kernel/README.md for the architecture map and parity notes.
 
 [dependencies]
-# JSON parsing with identical semantics to the parent crate (order + duplicate
-# key preservation, arbitrary-precision ints, lax number parsing).
+# JSON parsing with the parent crate's semantics (order, arbitrary-precision
+# ints, lax number parsing); repeated keys are merged like `json.loads`.
 jiter = "0.16"
 num-bigint = "0.4"
 num-traits = "0.2"
@@ -24,14 +24,14 @@ serde = { version = "1", features = ["derive"] }
 # preserve_order: schema field maps keep declaration order (like PyDict).
 serde_json = { version = "1", features = ["arbitrary_precision", "preserve_order"] }
 regex = "1"
-strum = "0.27"
-strum_macros = "0.27"
-speedate = "0.17"
+strum = "0.28"
+strum_macros = "0.28"
+speedate = "0.18"
 base64 = "0.22"
 hex = "0.4"
 ahash = "0.8"
 
 [dev-dependencies]
-# feature unification note: do NOT enable serde_json/preserve_order here — the
-# parent crate requires arbitrary_precision. Order-sensitive schema loading by
-# consumers should parse into ordered structures on the consumer side.
+# The [dependencies] above already enable serde_json's `arbitrary_precision`
+# and `preserve_order`, which the parent crate needs too; dev-dependencies add
+# no serde_json features of their own.

@@ -7,6 +7,8 @@
 
 use serde::Deserialize;
 
+use crate::definitions::{SchemaError, SchemaResult};
+
 use crate::value::Value;
 
 /// The constraint keys of the `date`, `time`, `datetime` and `timedelta` schemas. The kernel does
@@ -103,6 +105,220 @@ pub struct TypedDictField {
     pub schema: Box<CoreSchema>,
     pub required: bool,
     pub validation_alias: Option<String>,
+}
+
+/// Keys any schema may carry without changing validation.
+const ANY_SCHEMA_KEYS: &[&str] = &["type", "ref", "metadata", "serialization"];
+
+/// Keys whose values hold data or parts the kernel never validates with, so the key check does not
+/// look inside them.
+const OPAQUE_KEYS: &[&str] = &[
+    "metadata",
+    "serialization",
+    "computed_fields",
+    "default",
+    "default_factory",
+    "expected",
+    "members",
+    "le",
+    "lt",
+    "ge",
+    "gt",
+    "multiple_of",
+    "discriminator",
+];
+
+/// Config keys the kernel reads, and serialization and caching options that never change
+/// validation.
+const CONFIG_KEYS: &[&str] = &[
+    "title",
+    "strict",
+    "extra_fields_behavior",
+    "extra_behavior",
+    "loc_by_alias",
+    "validate_by_alias",
+    "validate_by_name",
+    "str_strip_whitespace",
+    "str_to_upper",
+    "str_to_lower",
+    "coerce_numbers_to_str",
+    "val_temporal_unit",
+    "microseconds_precision",
+    "ser_json_timedelta",
+    "ser_json_temporal",
+    "ser_json_bytes",
+    "ser_json_inf_nan",
+    "serialize_by_alias",
+    "cache_strings",
+];
+
+/// The keys the kernel reads for each schema type, besides [`ANY_SCHEMA_KEYS`]. `None` for a
+/// type the kernel does not support. The `model` keys about building the instance are the
+/// caller's to honour, since the kernel returns field values, not instances.
+fn schema_keys(schema_type: &str) -> Option<&'static [&'static str]> {
+    const TEMPORAL: &[&str] = &[
+        "strict",
+        "le",
+        "lt",
+        "ge",
+        "gt",
+        "now_op",
+        "now_utc_offset",
+        "tz_constraint",
+        "microseconds_precision",
+        "val_temporal_unit",
+    ];
+    const DEFAULT: &[&str] = &[
+        "schema",
+        "default",
+        "default_factory",
+        "default_factory_takes_data",
+        "validate_default",
+        "omit_on_error",
+    ];
+    const SEQUENCE: &[&str] = &["items_schema", "min_length", "max_length", "strict"];
+    Some(match schema_type {
+        "str" => &[
+            "strict",
+            "pattern",
+            "min_length",
+            "max_length",
+            "strip_whitespace",
+            "to_upper",
+            "to_lower",
+            "coerce_numbers_to_str",
+            "ascii_only",
+        ],
+        "int" => &["strict", "multiple_of", "le", "lt", "ge", "gt"],
+        "float" => &["strict", "allow_inf_nan", "multiple_of", "le", "lt", "ge", "gt"],
+        "bool" => &["strict"],
+        "none" => &[],
+        "bytes" => &["strict", "mode", "min_length", "max_length"],
+        "list" | "set" => SEQUENCE,
+        "dict" => &[
+            "keys_schema",
+            "values_schema",
+            "min_length",
+            "max_length",
+            "strict",
+            "fail_fast",
+        ],
+        "literal" => &["expected"],
+        "enum" => &["members", "cls"],
+        "nullable" => &["schema", "strict"],
+        "default" | "with-default" => DEFAULT,
+        "model-field" => &[
+            "schema",
+            "validation_alias",
+            "serialization_alias",
+            "serialization_exclude",
+            "frozen",
+        ],
+        "typed-dict-field" => &[
+            "schema",
+            "required",
+            "validation_alias",
+            "serialization_alias",
+            "serialization_exclude",
+        ],
+        "typed-dict" => &[
+            "cls",
+            "cls_name",
+            "config",
+            "fields",
+            "extras_schema",
+            "extra_behavior",
+            "computed_fields",
+            "total",
+        ],
+        "model" => &[
+            "cls",
+            "name",
+            "generic_origin",
+            "schema",
+            "config",
+            "custom_init",
+            "root_model",
+            "post_init",
+            "frozen",
+            "revalidate_instances",
+        ],
+        "model-fields" => &["fields", "model_name", "computed_fields", "extras_schema"],
+        "union" => &["choices", "mode"],
+        "tagged-union" => &["discriminator", "choices", "from_attributes"],
+        "json" => &["schema"],
+        "json-or-python" => &["json", "python"],
+        "lax-or-strict" => &["lax_schema", "strict_schema"],
+        "definition-ref" => &["schema_ref"],
+        "definitions" => &["definitions", "schema"],
+        "date" | "time" | "datetime" | "timedelta" => TEMPORAL,
+        "function-before" | "function-after" => &["function", "schema", "info_arg"],
+        _ => return None,
+    })
+}
+
+/// Fails on a schema type the kernel does not support, or a key it does not read.
+fn check_keys(value: &serde_json::Value) -> SchemaResult<()> {
+    match value {
+        serde_json::Value::Array(items) => items.iter().try_for_each(check_keys),
+        serde_json::Value::Object(entries) => {
+            let schema_type = entries.get("type").and_then(serde_json::Value::as_str);
+            let allowed = match schema_type {
+                Some(schema_type) => Some(
+                    schema_keys(schema_type)
+                        .ok_or_else(|| SchemaError(format!("the kernel does not support `{schema_type}` schemas")))?,
+                ),
+                None => None,
+            };
+            for (key, child) in entries {
+                if let (Some(schema_type), Some(allowed)) = (schema_type, allowed)
+                    && !ANY_SCHEMA_KEYS.contains(&key.as_str())
+                    && !allowed.contains(&key.as_str())
+                    && !is_plain_enum_sub_type(schema_type, key, child)
+                {
+                    return Err(SchemaError(format!(
+                        "the kernel does not read `{key}` on `{schema_type}` schemas"
+                    )));
+                }
+                if key == "config" {
+                    check_config_keys(child)?;
+                } else if !OPAQUE_KEYS.contains(&key.as_str()) {
+                    check_keys(child)?;
+                }
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// A `str` enum matches inputs exactly like a plain enum, which the kernel implements. `int` and
+/// `float` enums also accept numeric strings, which it does not.
+fn is_plain_enum_sub_type(schema_type: &str, key: &str, value: &serde_json::Value) -> bool {
+    schema_type == "enum" && key == "sub_type" && value.as_str() == Some("str")
+}
+
+fn check_config_keys(config: &serde_json::Value) -> SchemaResult<()> {
+    let Some(entries) = config.as_object() else {
+        return Ok(());
+    };
+    match entries.keys().find(|key| !CONFIG_KEYS.contains(&key.as_str())) {
+        Some(key) => Err(SchemaError(format!(
+            "the kernel does not read the `{key}` config option"
+        ))),
+        None => Ok(()),
+    }
+}
+
+impl CoreSchema {
+    /// Reads a core schema from its JSON form, refusing a schema type or key the kernel does not
+    /// read. pydantic adds options over time, and ignoring one would accept values pydantic
+    /// rejects; a refused schema is validated by pydantic instead. A key the kernel reads but
+    /// [`schema_keys`] misses is refused too, which costs speed, not correctness.
+    pub fn from_json(json: serde_json::Value) -> SchemaResult<Self> {
+        check_keys(&json)?;
+        serde_json::from_value(json).map_err(|err| SchemaError(err.to_string()))
+    }
 }
 
 /// A core schema, mirroring the schema types the kernel supports.
@@ -240,6 +456,9 @@ pub enum CoreSchema {
         schema: Option<Box<CoreSchema>>,
         #[serde(default)]
         default: Option<Value>,
+        /// Set when the default is built in Python, so the kernel cannot build it.
+        #[serde(default)]
+        default_factory: Option<serde_json::Value>,
         #[serde(default)]
         validate_default: Option<bool>,
         #[serde(default)]
@@ -259,6 +478,9 @@ pub enum CoreSchema {
         schema: Option<Box<CoreSchema>>,
         #[serde(default)]
         default: Option<Value>,
+        /// Set when the default is built in Python, so the kernel cannot build it.
+        #[serde(default)]
+        default_factory: Option<serde_json::Value>,
         #[serde(default)]
         validate_default: Option<bool>,
         #[serde(default)]
@@ -274,6 +496,9 @@ pub enum CoreSchema {
         fields: Vec<TypedDictField>,
         #[serde(default)]
         extras_schema: Option<Box<CoreSchema>>,
+        /// Takes precedence over the config's `extra_fields_behavior`, as upstream.
+        #[serde(default)]
+        extra_behavior: Option<ExtraBehavior>,
     },
     #[serde(rename = "model")]
     Model {
@@ -392,15 +617,22 @@ where
                 .get("schema")
                 .cloned()
                 .ok_or_else(|| serde::de::Error::custom(format!("field '{name}' missing 'schema'")))?;
-            let inner: CoreSchema =
-                serde_json::from_value(schema).map_err(serde::de::Error::custom)?;
+            let inner: CoreSchema = serde_json::from_value(schema).map_err(serde::de::Error::custom)?;
+            let validation_alias = match info.get("validation_alias") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(serde_json::Value::String(alias)) => Some(alias.clone()),
+                // `AliasChoices` and `AliasPath` lookups are not implemented
+                Some(_) => {
+                    return Err(serde::de::Error::custom(format!(
+                        "field '{name}' has a validation_alias the kernel cannot look up"
+                    )));
+                }
+            };
             Ok(TypedDictField {
                 name,
                 schema: Box::new(inner),
                 required: info.get("required").and_then(|r| r.as_bool()).unwrap_or(true),
-                validation_alias: info
-                    .get("validation_alias")
-                    .and_then(|a| a.as_str().map(str::to_string)),
+                validation_alias,
             })
         })
         .collect()
@@ -556,6 +788,7 @@ impl CoreSchema {
         CoreSchema::WithDefault {
             schema: Some(Box::new(schema)),
             default,
+            default_factory: None,
             validate_default: None,
             omit_on_error: None,
         }
@@ -568,6 +801,7 @@ impl CoreSchema {
             config: None,
             fields,
             extras_schema: None,
+            extra_behavior: None,
         }
     }
 

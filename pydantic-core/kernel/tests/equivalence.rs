@@ -10,14 +10,12 @@ use serde_json::json;
 /// Compile a schema from its JSON form — the same path consumers use when
 /// converting a Python `__pydantic_core_schema__` dict via `pythonize`.
 fn compile(schema_json: &serde_json::Value) -> CompiledSchema {
-    let schema: CoreSchema = serde_json::from_value(schema_json.clone())
-        .expect("schema should deserialize");
+    let schema = CoreSchema::from_json(schema_json.clone()).expect("schema should load");
     CompiledSchema::with_title(&schema, None, "Model").expect("schema should compile")
 }
 
 fn compile_titled(schema_json: &serde_json::Value, title: &str) -> CompiledSchema {
-    let schema: CoreSchema = serde_json::from_value(schema_json.clone())
-        .expect("schema should deserialize");
+    let schema = CoreSchema::from_json(schema_json.clone()).expect("schema should load");
     CompiledSchema::with_title(&schema, None, title).expect("schema should compile")
 }
 
@@ -922,6 +920,92 @@ fn test_deserialized_numbers_round_trip() {
     assert!(matches!(value, Value::Int(pydantic_core_kernel::Int::Big(_))));
     let value: Value = serde_json::from_str("1.5").unwrap();
     assert_eq!(value, Value::Float(1.5));
+}
+
+/// Whether a schema loads and compiles, the way a consumer sees it.
+fn builds(schema_json: serde_json::Value) -> bool {
+    CoreSchema::from_json(schema_json)
+        .and_then(|schema| CompiledSchema::with_title(&schema, None, "Model"))
+        .is_ok()
+}
+
+#[test]
+fn test_unknown_schema_keys_are_refused() {
+    // options the kernel does not read must not be ignored
+    assert!(!builds(json!({"type": "str", "regex_engine": "python-re"})));
+    assert!(!builds(
+        json!({"type": "union", "choices": [{"type": "int"}, {"type": "str"}], "custom_error_type": "x"})
+    ));
+    assert!(!builds(
+        json!({"type": "list", "items_schema": {"type": "int", "strict": true, "fail_fast": true}})
+    ));
+    assert!(!builds(
+        json!({"type": "model", "schema": {"type": "model-fields", "fields": {}}, "config": {"hide_input_in_errors": true}})
+    ));
+    assert!(!builds(json!({"type": "decimal"})));
+    // keys that never change validation, and data that only looks like a schema
+    assert!(builds(
+        json!({"type": "int", "ref": "x", "metadata": {"anything": 1}, "serialization": {"type": "function-plain"}})
+    ));
+    assert!(builds(
+        json!({"type": "with-default", "schema": {"type": "dict"}, "default": {"type": "not-a-schema"}})
+    ));
+    assert!(builds(
+        json!({"type": "model", "schema": {"type": "model-fields", "fields": {}}, "config": {"title": "M", "ser_json_timedelta": "float"}})
+    ));
+}
+
+#[test]
+fn test_python_built_defaults() {
+    let factory_field = json!({"type": "with-default", "schema": {"type": "list"}, "default_factory": "python"});
+    // a typed dict returns its defaults as they are, so it cannot use one built in Python
+    assert!(!builds(json!({"type": "typed-dict", "fields": {
+        "items": {"type": "typed-dict-field", "schema": factory_field, "required": false}
+    }})));
+    // a model leaves a missing field out for the caller to build
+    let schema = compile(&json!({"type": "model", "schema": {"type": "model-fields", "fields": {
+        "items": {"type": "model-field", "schema": factory_field}
+    }}}));
+    assert!(schema.validate_json(b"{}").is_ok());
+}
+
+#[test]
+fn test_typed_dict_field_alias_lists_are_refused() {
+    for alias in [json!(["x", "y"]), json!([["p", 0]])] {
+        assert!(!builds(json!({"type": "typed-dict", "fields": {
+            "a": {"type": "typed-dict-field", "schema": {"type": "int"}, "validation_alias": alias}
+        }})));
+    }
+}
+
+#[test]
+fn test_typed_dict_schema_extra_behavior() {
+    // the schema's own extra_behavior wins over the config, as upstream
+    let schema = compile(&json!({"type": "typed-dict", "extra_behavior": "forbid", "fields": {
+        "a": {"type": "typed-dict-field", "schema": {"type": "int"}}
+    }}));
+    assert_eq!(
+        err_type(&first_error(&schema, br#"{"a": 1, "b": 2}"#)),
+        "extra_forbidden"
+    );
+}
+
+#[test]
+fn test_enum_uses_python_equality() {
+    // pydantic matches enum values with Python `==`
+    let ints = compile(&json!({"type": "enum", "members": [1, "b"]}));
+    for input in [&b"1"[..], b"1.0", b"true"] {
+        assert_eq!(ints.validate_json(input).unwrap(), Value::Int(1i64.into()), "{input:?}");
+    }
+    assert!(ints.validate_json(b"\"1\"").is_err());
+    assert!(ints.validate_json(b"2.5").is_err());
+    let floats = compile(&json!({"type": "enum", "members": [1.0, 2.5]}));
+    assert_eq!(floats.validate_json(b"1").unwrap(), Value::Float(1.0));
+    assert_eq!(floats.validate_json(b"true").unwrap(), Value::Float(1.0));
+    assert_eq!(floats.validate_json(b"2.5").unwrap(), Value::Float(2.5));
+    // a str enum matches like a plain one; int enums also take numeric strings, so they are refused
+    assert!(builds(json!({"type": "enum", "members": ["r"], "sub_type": "str"})));
+    assert!(!builds(json!({"type": "enum", "members": [1], "sub_type": "int"})));
 }
 
 #[test]
