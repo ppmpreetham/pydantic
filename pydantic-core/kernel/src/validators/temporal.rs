@@ -270,6 +270,28 @@ fn float_as_duration(input: &Value, total_seconds: f64) -> ValResult<Duration> {
         .map_err(|err| parse_error(input, &err, timedelta_parsing))
 }
 
+/// speedate accepts year 0, which Python's `date` cannot hold; upstream fails while converting the
+/// value to Python, with this message.
+fn reject_year_zero(input: &Value, date: Date, error_type: fn(String) -> ErrorType) -> ValResult<()> {
+    if date.year == 0 {
+        return Err(ValError::new(error_type("year 0 is out of range".to_owned()), input));
+    }
+    Ok(())
+}
+
+/// speedate bounds only the day count, so it accepts a negative duration just past
+/// `timedelta.min`. Python cannot build that `timedelta`: upstream raises `OverflowError` there,
+/// and the kernel reports it as a parsing error with the same text.
+fn reject_below_timedelta_min(input: &Value, duration: &Duration) -> ValResult<()> {
+    if !duration.positive && duration.day == 999_999_999 && (duration.second, duration.microsecond) != (0, 0) {
+        return Err(ValError::new(
+            timedelta_parsing("days=-1000000000; must have magnitude <= 999999999".to_owned()),
+            input,
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Debug)]
 pub struct DateValidator {
     pub strict: bool,
@@ -286,6 +308,7 @@ impl Validator for DateValidator {
             }
             Err(err) => return Err(err),
         };
+        reject_year_zero(input, date, date_parsing)?;
         Ok(Value::Date(date))
     }
 
@@ -310,6 +333,7 @@ impl Validator for DatetimeValidator {
             }
             Err(err) => return Err(err),
         };
+        reject_year_zero(input, datetime.date, datetime_parsing)?;
         Ok(Value::DateTime(datetime))
     }
 
@@ -376,7 +400,9 @@ impl Validator for TimeDeltaValidator {
                 Some(Number::Big) | None => return Err(ValError::new(ErrorType::TimeDeltaType, input)),
             }
         };
-        Ok(Value::Duration(duration.unpack(state)))
+        let duration = duration.unpack(state);
+        reject_below_timedelta_min(input, &duration)?;
+        Ok(Value::Duration(duration))
     }
 
     fn get_name(&self) -> &str {

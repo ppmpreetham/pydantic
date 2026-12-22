@@ -387,25 +387,25 @@ pub fn build_validator(
             return build_validator(schema, config, definitions);
         }
         CoreSchema::Date { strict, constraints } => {
-            refuse_temporal_constraints("date", constraints)?;
+            refuse_temporal_constraints("date", constraints, config)?;
             KValidator::Date(temporal::DateValidator {
                 strict: is_strict(*strict, config),
             })
         }
         CoreSchema::Time { strict, constraints } => {
-            refuse_temporal_constraints("time", constraints)?;
+            refuse_temporal_constraints("time", constraints, config)?;
             KValidator::Time(temporal::TimeValidator {
                 strict: is_strict(*strict, config),
             })
         }
         CoreSchema::Datetime { strict, constraints } => {
-            refuse_temporal_constraints("datetime", constraints)?;
+            refuse_temporal_constraints("datetime", constraints, config)?;
             KValidator::Datetime(temporal::DatetimeValidator {
                 strict: is_strict(*strict, config),
             })
         }
         CoreSchema::TimeDelta { strict, constraints } => {
-            refuse_temporal_constraints("timedelta", constraints)?;
+            refuse_temporal_constraints("timedelta", constraints, config)?;
             KValidator::TimeDelta(temporal::TimeDeltaValidator {
                 strict: is_strict(*strict, config),
             })
@@ -422,9 +422,15 @@ pub fn build_validator(
 }
 
 /// Fails the build for a temporal schema with a constraint the kernel does not check.
-fn refuse_temporal_constraints(schema_type: &str, constraints: &TemporalConstraints) -> SchemaResult<()> {
-    match constraints.unsupported() {
-        Some(key) => Err(SchemaError(format!("the kernel does not check `{key}` on `{schema_type}` schemas"))),
+fn refuse_temporal_constraints(
+    schema_type: &str,
+    constraints: &TemporalConstraints,
+    config: Option<&CoreConfig>,
+) -> SchemaResult<()> {
+    match constraints.unsupported(config) {
+        Some(key) => Err(SchemaError(format!(
+            "the kernel does not check `{key}` on `{schema_type}` schemas"
+        ))),
         None => Ok(()),
     }
 }

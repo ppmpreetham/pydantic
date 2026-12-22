@@ -35,9 +35,14 @@ pub struct TemporalConstraints {
 }
 
 impl TemporalConstraints {
-    /// The first constraint the kernel cannot check, if any. The default microsecond and timestamp
-    /// handling (`truncate`, `infer`) is what the kernel implements.
-    pub fn unsupported(&self) -> Option<&'static str> {
+    /// The first constraint the kernel cannot check, if any. The microsecond and timestamp
+    /// handling can also come from the model config, as upstream reads it; the kernel implements
+    /// only the defaults, `truncate` and `infer`.
+    pub fn unsupported(&self, config: Option<&CoreConfig>) -> Option<&'static str> {
+        let precision = (self.microseconds_precision.as_deref())
+            .or_else(|| config.and_then(|config| config.microseconds_precision.as_deref()));
+        let unit = (self.val_temporal_unit.as_deref())
+            .or_else(|| config.and_then(|config| config.val_temporal_unit.as_deref()));
         [
             ("le", self.le.is_some()),
             ("lt", self.lt.is_some()),
@@ -48,12 +53,9 @@ impl TemporalConstraints {
             ("tz_constraint", self.tz_constraint.is_some()),
             (
                 "microseconds_precision",
-                self.microseconds_precision.as_deref().is_some_and(|v| v != "truncate"),
+                precision.is_some_and(|value| value != "truncate"),
             ),
-            (
-                "val_temporal_unit",
-                self.val_temporal_unit.as_deref().is_some_and(|v| v != "infer"),
-            ),
+            ("val_temporal_unit", unit.is_some_and(|value| value != "infer")),
         ]
         .into_iter()
         .find_map(|(key, set)| set.then_some(key))
@@ -75,6 +77,9 @@ pub struct CoreConfig {
     pub str_to_upper: Option<bool>,
     pub str_to_lower: Option<bool>,
     pub coerce_numbers_to_str: Option<bool>,
+    /// Read only to refuse the temporal handling the kernel does not implement.
+    pub val_temporal_unit: Option<String>,
+    pub microseconds_precision: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]

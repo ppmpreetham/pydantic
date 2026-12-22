@@ -8,6 +8,7 @@
 
 use std::fmt;
 
+use ahash::{AHashMap, RandomState};
 use num_bigint::BigInt;
 use num_traits::ToPrimitive;
 
@@ -293,6 +294,62 @@ pub fn truncate_repr(s: &str, limit: usize) -> String {
     }
 }
 
+/// Objects up to this size find a repeated key by scanning their entries.
+const SCAN_LIMIT: usize = 16;
+
+/// Builds a [`Value::Object`] the way `json.loads` builds a dict: a repeated key keeps its first
+/// position and takes the later value. Past [`SCAN_LIMIT`] entries, a key-hash index finds
+/// repeats, so a wide object is not scanned once per key.
+pub(crate) struct ObjectBuilder {
+    entries: Vec<(String, Value)>,
+    /// Each key hash, with the position of the first entry that has it.
+    index: Option<(RandomState, AHashMap<u64, usize>)>,
+}
+
+impl ObjectBuilder {
+    pub(crate) fn with_capacity(capacity: usize) -> Self {
+        Self {
+            entries: Vec::with_capacity(capacity),
+            index: None,
+        }
+    }
+
+    pub(crate) fn insert(&mut self, key: impl AsRef<str> + Into<String>, value: Value) {
+        if self.index.is_none() && self.entries.len() == SCAN_LIMIT {
+            let hasher = RandomState::new();
+            let mut index = AHashMap::with_capacity(SCAN_LIMIT * 2);
+            for (at, (seen, _)) in self.entries.iter().enumerate() {
+                index.entry(hasher.hash_one(seen.as_str())).or_insert(at);
+            }
+            self.index = Some((hasher, index));
+        }
+        let key_text = key.as_ref();
+        let found = match &mut self.index {
+            None => self.entries.iter().position(|(seen, _)| seen == key_text),
+            Some((hasher, index)) => {
+                let hash = hasher.hash_one(key_text);
+                match index.get(&hash) {
+                    Some(&at) if self.entries[at].0 == key_text => Some(at),
+                    // another key with the same hash
+                    Some(_) => self.entries.iter().position(|(seen, _)| seen == key_text),
+                    None => {
+                        index.insert(hash, self.entries.len());
+                        None
+                    }
+                }
+            }
+        };
+        match found {
+            Some(at) => self.entries[at].1 = value,
+            None => self.entries.push((key.into(), value)),
+        }
+    }
+
+    pub(crate) fn finish(self) -> Value {
+        Value::Object(self.entries)
+    }
+}
+
 // ---------------------------------------------------------------------------
 // serde support — schemas (and error details) carry `Value` leaves, so it
 // participates in `CoreSchema`'s derive(Deserialize). Objects serialize as
@@ -394,11 +451,11 @@ impl<'de> serde::Deserialize<'de> for Value {
             }
 
             fn visit_map<A: serde::de::MapAccess<'de>>(self, mut access: A) -> Result<Value, A::Error> {
-                let mut out = Vec::with_capacity(access.size_hint().unwrap_or(0));
-                while let Some((k, v)) = access.next_entry::<String, Value>()? {
-                    out.push((k, v));
+                let mut object = ObjectBuilder::with_capacity(access.size_hint().unwrap_or(0));
+                while let Some((key, value)) = access.next_entry::<String, Value>()? {
+                    object.insert(key, value);
                 }
-                Ok(Value::Object(out))
+                Ok(object.finish())
             }
         }
 

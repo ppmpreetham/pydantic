@@ -834,6 +834,65 @@ fn test_repeated_json_keys() {
 }
 
 #[test]
+fn test_temporal_config_options_are_refused() {
+    // upstream reads these from the model config too
+    for config in [
+        json!({"val_temporal_unit": "milliseconds"}),
+        json!({"microseconds_precision": "error"}),
+    ] {
+        let schema: CoreSchema = serde_json::from_value(json!({"type": "datetime"})).unwrap();
+        let config: pydantic_core_kernel::CoreConfig = serde_json::from_value(config.clone()).unwrap();
+        assert!(
+            CompiledSchema::with_title(&schema, Some(&config), "Model").is_err(),
+            "{config:?} should be refused"
+        );
+    }
+    let schema: CoreSchema = serde_json::from_value(json!({"type": "timedelta"})).unwrap();
+    let config: pydantic_core_kernel::CoreConfig =
+        serde_json::from_value(json!({"val_temporal_unit": "infer", "microseconds_precision": "truncate"})).unwrap();
+    assert!(CompiledSchema::with_title(&schema, Some(&config), "Model").is_ok());
+}
+
+#[test]
+fn test_year_zero_is_rejected() {
+    let date = compile(&json!({"type": "date"}));
+    let datetime = compile(&json!({"type": "datetime"}));
+    let d = first_error(&date, b"\"0000-01-01\"");
+    assert_eq!(err_type(&d), "date_parsing");
+    assert_eq!(
+        err_msg(&d),
+        "Input should be a valid date in the format YYYY-MM-DD, year 0 is out of range"
+    );
+    assert_eq!(err_type(&first_error(&date, b"-62167219200000")), "date_parsing");
+    let d = first_error(&datetime, b"\"0000-01-01T00:00:00\"");
+    assert_eq!(err_msg(&d), "Input should be a valid datetime, year 0 is out of range");
+    assert!(date.validate_json(b"\"0001-01-01\"").is_ok());
+}
+
+#[test]
+fn test_duration_below_timedelta_min_is_rejected() {
+    let schema = compile(&json!({"type": "timedelta"}));
+    for input in [&b"-86399999913601"[..], b"-86399999913601.0"] {
+        assert_eq!(err_type(&first_error(&schema, input)), "time_delta_parsing");
+    }
+    assert!(schema.validate_json(b"-86399999913600").is_ok());
+    // timedelta.max is 999999999 days, 23:59:59.999999, so the positive side keeps the remainder
+    assert!(schema.validate_json(b"86399999913601").is_ok());
+}
+
+#[test]
+fn test_repeated_keys_in_deserialized_values() {
+    let value: Value = serde_json::from_str(r#"{"a": 1, "b": 2, "a": 3}"#).unwrap();
+    assert_eq!(
+        value,
+        Value::Object(vec![
+            ("a".to_owned(), Value::Int(3i64.into())),
+            ("b".to_owned(), Value::Int(2i64.into()))
+        ])
+    );
+}
+
+#[test]
 fn test_big_int_serializes_as_number() {
     let big = Value::Int(pydantic_core_kernel::Int::Big("100000000000000000000".parse().unwrap()));
     assert_eq!(serde_json::to_string(&big).unwrap(), "100000000000000000000");

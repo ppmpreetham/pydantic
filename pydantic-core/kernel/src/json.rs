@@ -3,17 +3,11 @@
 //! and `serde_json::Value`. A repeated object key keeps its first position and
 //! its last value, as in the dict `json.loads` builds.
 
-use std::collections::hash_map::Entry;
-
-use ahash::AHashMap;
 use jiter::JsonValue;
 
-use crate::value::{Int, Value};
+use crate::value::{Int, ObjectBuilder, Value};
 
 use num_bigint::BigInt;
-
-/// Objects up to this size look for repeated keys without building an index.
-const SCAN_LIMIT: usize = 16;
 
 /// Parse JSON bytes into a [`Value`] — port of the jiter parse used by
 /// `SchemaValidator::validate_json`.
@@ -44,27 +38,11 @@ pub fn jiter_to_value(value: &JsonValue<'_>) -> Result<Value, String> {
             Value::Array(out)
         }
         JsonValue::Object(entries) => {
-            let mut out: Vec<(String, Value)> = Vec::with_capacity(entries.len());
-            // small objects find a repeated key by scanning, large ones through an index
-            let mut index = (entries.len() > SCAN_LIMIT).then(|| AHashMap::with_capacity(entries.len()));
+            let mut object = ObjectBuilder::with_capacity(entries.len());
             for (key, value) in entries.iter() {
-                let value = jiter_to_value(value)?;
-                let seen = match &mut index {
-                    Some(index) => match index.entry(key.as_ref()) {
-                        Entry::Occupied(slot) => Some(*slot.get()),
-                        Entry::Vacant(slot) => {
-                            slot.insert(out.len());
-                            None
-                        }
-                    },
-                    None => out.iter().position(|(seen, _)| seen == key.as_ref()),
-                };
-                match seen {
-                    Some(at) => out[at].1 = value,
-                    None => out.push((key.to_string(), value)),
-                }
+                object.insert(key.as_ref(), jiter_to_value(value)?);
             }
-            Value::Object(out)
+            object.finish()
         }
     })
 }
