@@ -54,7 +54,7 @@ pub use error::{
     ErrorDetail, ErrorType, InputKind, LocItem, Location, Number, ValError, ValLineError, ValidationError,
     ValResult, DEFAULT_ERROR_URL_PREFIX,
 };
-pub use schema::{CoreConfig, CoreSchema, ExtraBehavior, TypedDictField};
+pub use schema::{CoreConfig, CoreSchema, ExtraBehavior, TemporalConstraints, TypedDictField};
 pub use serialize::{SerError, SerializeConfig};
 pub use state::{Exactness, ValidationState};
 pub use value::{Int, Value};

@@ -1,10 +1,11 @@
 //! JSON boundary: parse via jiter (the same parser the parent crate uses, so
-//! int/float/duplicate-key/ordering semantics are identical) and convert
-//! between [`Value`] and `serde_json::Value`.
+//! int/float/ordering semantics are identical) and convert between [`Value`]
+//! and `serde_json::Value`. A repeated object key keeps its first position and
+//! its last value, as in the dict `json.loads` builds.
 
 use jiter::JsonValue;
 
-use crate::value::{Int, Value};
+use crate::value::{Int, ObjectBuilder, Value};
 
 use num_bigint::BigInt;
 
@@ -15,6 +16,8 @@ pub fn parse_json(json: &[u8]) -> Result<Value, String> {
     let value = jiter
         .next_value()
         .map_err(|e| e.to_string())?;
+    // like `validate_json`, data after the value is an error
+    jiter.finish().map_err(|e| e.to_string())?;
     jiter_to_value(&value)
 }
 
@@ -35,11 +38,11 @@ pub fn jiter_to_value(value: &JsonValue<'_>) -> Result<Value, String> {
             Value::Array(out)
         }
         JsonValue::Object(entries) => {
-            let mut out = Vec::with_capacity(entries.len());
-            for (k, v) in entries.iter() {
-                out.push((k.to_string(), jiter_to_value(v)?));
+            let mut object = ObjectBuilder::with_capacity(entries.len());
+            for (key, value) in entries.iter() {
+                object.insert(key.as_ref(), jiter_to_value(value)?);
             }
-            Value::Object(out)
+            object.finish()
         }
     })
 }

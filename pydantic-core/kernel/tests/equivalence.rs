@@ -10,14 +10,12 @@ use serde_json::json;
 /// Compile a schema from its JSON form — the same path consumers use when
 /// converting a Python `__pydantic_core_schema__` dict via `pythonize`.
 fn compile(schema_json: &serde_json::Value) -> CompiledSchema {
-    let schema: CoreSchema = serde_json::from_value(schema_json.clone())
-        .expect("schema should deserialize");
+    let schema = CoreSchema::from_json(schema_json.clone()).expect("schema should load");
     CompiledSchema::with_title(&schema, None, "Model").expect("schema should compile")
 }
 
 fn compile_titled(schema_json: &serde_json::Value, title: &str) -> CompiledSchema {
-    let schema: CoreSchema = serde_json::from_value(schema_json.clone())
-        .expect("schema should deserialize");
+    let schema = CoreSchema::from_json(schema_json.clone()).expect("schema should load");
     CompiledSchema::with_title(&schema, None, title).expect("schema should compile")
 }
 
@@ -670,8 +668,356 @@ fn test_date_and_datetime() {
     let schema = compile(&json!({"type": "datetime"}));
     let v = schema.validate_json(b"\"2020-01-01T12:30:00Z\"").unwrap();
     assert!(matches!(v, Value::DateTime(_)));
-    let d = first_error(&schema, b"123");
+    let d = first_error(&schema, b"true");
     assert_eq!(err_type(&d), "datetime_type");
+}
+
+/// Python-mode errors, the way consumers validate data `json.loads` produced.
+fn python_error(schema: &CompiledSchema, input: &Value) -> serde_json::Value {
+    let e = schema.validate_value(input).expect_err("expected validation failure");
+    let details = e.errors();
+    assert_eq!(details.len(), 1, "expected exactly one error, got {details:?}");
+    serde_json::to_value(&details[0]).expect("serializable")
+}
+
+#[test]
+fn test_datetime_from_numbers() {
+    // int_as_datetime / float_as_datetime: lax numbers are UTC unix timestamps
+    let schema = compile(&json!({"type": "datetime"}));
+    let v = schema.validate_json(b"1700000000").unwrap();
+    assert!(matches!(v, Value::DateTime(dt) if dt.to_string() == "2023-11-14T22:13:20Z"));
+    let v = schema.validate_json(b"1700000000.5").unwrap();
+    assert!(matches!(v, Value::DateTime(dt) if dt.time.microsecond == 500_000 && dt.time.tz_offset == Some(0)));
+    // a number in a string is a UTC timestamp too
+    let v = schema.validate_json(b"\"1700000000\"").unwrap();
+    assert!(matches!(v, Value::DateTime(dt) if dt.time.tz_offset == Some(0)));
+    // a JSON integer past i64 is not a number to the JSON parser
+    let d = first_error(&schema, b"100000000000000000000");
+    assert_eq!(err_type(&d), "datetime_type");
+    // Python reads it as a float, which is out of range
+    let big = Value::Int(pydantic_core_kernel::Int::Big("100000000000000000000".parse().unwrap()));
+    let d = python_error(&schema, &big);
+    assert_eq!(err_type(&d), "datetime_parsing");
+    assert_eq!(
+        err_msg(&d),
+        "Input should be a valid datetime, dates after 9999 are not supported as unix timestamps"
+    );
+    // strict mode takes only strings from JSON
+    let strict = compile(&json!({"type": "datetime", "strict": true}));
+    assert_eq!(err_type(&first_error(&strict, b"1700000000")), "datetime_type");
+}
+
+#[test]
+fn test_date_from_numbers() {
+    let schema = compile(&json!({"type": "date"}));
+    let v = schema.validate_json(b"0").unwrap();
+    assert!(matches!(v, Value::Date(d) if d.to_string() == "1970-01-01"));
+    let d = first_error(&schema, b"1700000000");
+    assert_eq!(err_type(&d), "date_from_datetime_inexact");
+    assert_eq!(err_type(&first_error(&schema, b"true")), "date_type");
+}
+
+#[test]
+fn test_time_from_numbers() {
+    let schema = compile(&json!({"type": "time"}));
+    let v = schema.validate_json(b"3600").unwrap();
+    assert!(matches!(v, Value::Time(t) if (t.hour, t.minute, t.tz_offset) == (1, 0, Some(0))));
+    let v = schema.validate_json(b"3600.5").unwrap();
+    assert!(matches!(v, Value::Time(t) if t.microsecond == 500_000));
+    let d = first_error(&schema, b"-1");
+    assert_eq!(
+        err_msg(&d),
+        "Input should be in a valid time format, time in seconds should be positive"
+    );
+    // speedate's documentation is the error text, not its variant name
+    let d = first_error(&schema, b"\"3600\"");
+    assert_eq!(
+        err_msg(&d),
+        "Input should be in a valid time format, input is too short"
+    );
+    assert_eq!(err_type(&first_error(&schema, b"true")), "time_type");
+}
+
+#[test]
+fn test_timedelta_from_numbers() {
+    let schema = compile(&json!({"type": "timedelta"}));
+    let v = schema.validate_json(b"10").unwrap();
+    assert!(matches!(v, Value::Duration(d) if d.positive && (d.day, d.second) == (0, 10)));
+    let v = schema.validate_json(b"-3").unwrap();
+    assert!(matches!(v, Value::Duration(d) if !d.positive && d.second == 3));
+    let v = schema.validate_json(b"1.5").unwrap();
+    assert!(matches!(v, Value::Duration(d) if (d.second, d.microsecond) == (1, 500_000)));
+    // JSON mode calls it a duration, Python mode a timedelta
+    let d = first_error(&schema, b"\"10\"");
+    assert_eq!(
+        err_msg(&d),
+        "Input should be a valid duration, \"day\" identifier in duration not correctly formatted"
+    );
+    let d = python_error(&schema, &Value::Str("10".to_owned()));
+    assert_eq!(
+        err_msg(&d),
+        "Input should be a valid timedelta, \"day\" identifier in duration not correctly formatted"
+    );
+    let too_large = "Input should be a valid timedelta, durations may not exceed 999,999,999 days";
+    assert_eq!(err_msg(&python_error(&schema, &Value::Float(1e300))), too_large);
+    assert_eq!(
+        err_type(&first_error(&schema, b"100000000000000000000")),
+        "time_delta_type"
+    );
+    let big = Value::Int(pydantic_core_kernel::Int::Big("100000000000000000000".parse().unwrap()));
+    assert_eq!(err_msg(&python_error(&schema, &big)), too_large);
+    // a Python bool is an int for timedelta; a JSON one is not a number
+    let v = schema.validate_value(&Value::Bool(true)).unwrap();
+    assert!(matches!(v, Value::Duration(d) if d.second == 1));
+    assert_eq!(err_type(&first_error(&schema, b"true")), "time_delta_type");
+}
+
+#[test]
+fn test_temporal_constraints_are_refused() {
+    // the kernel does not check these, so the schema must not compile
+    for schema in [
+        json!({"type": "date", "gt": "2020-01-01"}),
+        json!({"type": "date", "now_op": "past"}),
+        json!({"type": "datetime", "tz_constraint": "aware"}),
+        json!({"type": "datetime", "microseconds_precision": "error"}),
+        json!({"type": "time", "le": "12:00:00"}),
+        json!({"type": "timedelta", "ge": 5.0}),
+        json!({"type": "date", "val_temporal_unit": "milliseconds"}),
+    ] {
+        let parsed: CoreSchema = serde_json::from_value(schema.clone()).expect("schema should deserialize");
+        assert!(
+            CompiledSchema::with_title(&parsed, None, "Model").is_err(),
+            "{schema} should be refused"
+        );
+    }
+    // pydantic's defaults are what the kernel implements
+    compile(&json!({"type": "datetime", "microseconds_precision": "truncate", "val_temporal_unit": "infer"}));
+}
+
+#[test]
+fn test_repeated_json_keys() {
+    // like json.loads: the first position and the last value win
+    let schema = compile(&json!({"type": "typed-dict", "fields": {
+        "x": {"schema": {"type": "int"}, "required": true}
+    }}));
+    assert_eq!(
+        schema.validate_json(br#"{"x": "bad", "x": 2}"#).unwrap().get("x"),
+        Some(&Value::Int(2i64.into()))
+    );
+    assert_eq!(
+        err_type(&first_error(&schema, br#"{"x": 1, "x": "bad"}"#)),
+        "int_parsing"
+    );
+
+    let schema = compile(&json!({"type": "dict", "max_length": 2}));
+    let v = schema.validate_json(br#"{"a": 1, "a": 2, "b": 3}"#).unwrap();
+    assert_eq!(
+        v,
+        Value::Object(vec![
+            ("a".to_owned(), Value::Int(2i64.into())),
+            ("b".to_owned(), Value::Int(3i64.into()))
+        ])
+    );
+    // objects past the scan limit use an index
+    let keys: String = (0..20).map(|i| format!("\"k{i}\": {i}, ")).collect();
+    let json = format!("{{{keys}\"k3\": 99}}");
+    let Value::Object(entries) = compile(&json!({"type": "dict"}))
+        .validate_json(json.as_bytes())
+        .unwrap()
+    else {
+        panic!("expected an object");
+    };
+    assert_eq!(entries.len(), 20);
+    assert_eq!(entries[3], ("k3".to_owned(), Value::Int(99i64.into())));
+}
+
+#[test]
+fn test_temporal_config_options_are_refused() {
+    // upstream reads these from the model config too
+    for config in [
+        json!({"val_temporal_unit": "milliseconds"}),
+        json!({"microseconds_precision": "error"}),
+    ] {
+        let schema: CoreSchema = serde_json::from_value(json!({"type": "datetime"})).unwrap();
+        let config: pydantic_core_kernel::CoreConfig = serde_json::from_value(config.clone()).unwrap();
+        assert!(
+            CompiledSchema::with_title(&schema, Some(&config), "Model").is_err(),
+            "{config:?} should be refused"
+        );
+    }
+    let schema: CoreSchema = serde_json::from_value(json!({"type": "timedelta"})).unwrap();
+    let config: pydantic_core_kernel::CoreConfig =
+        serde_json::from_value(json!({"val_temporal_unit": "infer", "microseconds_precision": "truncate"})).unwrap();
+    assert!(CompiledSchema::with_title(&schema, Some(&config), "Model").is_ok());
+}
+
+#[test]
+fn test_year_zero_is_rejected() {
+    let date = compile(&json!({"type": "date"}));
+    let datetime = compile(&json!({"type": "datetime"}));
+    let d = first_error(&date, b"\"0000-01-01\"");
+    assert_eq!(err_type(&d), "date_parsing");
+    assert_eq!(
+        err_msg(&d),
+        "Input should be a valid date in the format YYYY-MM-DD, year 0 is out of range"
+    );
+    assert_eq!(err_type(&first_error(&date, b"-62167219200000")), "date_parsing");
+    let d = first_error(&datetime, b"\"0000-01-01T00:00:00\"");
+    assert_eq!(err_msg(&d), "Input should be a valid datetime, year 0 is out of range");
+    assert!(date.validate_json(b"\"0001-01-01\"").is_ok());
+}
+
+#[test]
+fn test_duration_below_timedelta_min_is_rejected() {
+    let schema = compile(&json!({"type": "timedelta"}));
+    for input in [&b"-86399999913601"[..], b"-86399999913601.0"] {
+        assert_eq!(err_type(&first_error(&schema, input)), "time_delta_parsing");
+    }
+    assert!(schema.validate_json(b"-86399999913600").is_ok());
+    // timedelta.max is 999999999 days, 23:59:59.999999, so the positive side keeps the remainder
+    assert!(schema.validate_json(b"86399999913601").is_ok());
+}
+
+#[test]
+fn test_repeated_keys_in_deserialized_values() {
+    let value: Value = serde_json::from_str(r#"{"a": 1, "b": 2, "a": 3}"#).unwrap();
+    assert_eq!(
+        value,
+        Value::Object(vec![
+            ("a".to_owned(), Value::Int(3i64.into())),
+            ("b".to_owned(), Value::Int(2i64.into()))
+        ])
+    );
+}
+
+#[test]
+fn test_config_unit_is_checked_despite_schema_unit() {
+    // upstream reads val_temporal_unit only from the config
+    let schema: CoreSchema = serde_json::from_value(json!({"type": "datetime", "val_temporal_unit": "infer"})).unwrap();
+    let config: pydantic_core_kernel::CoreConfig =
+        serde_json::from_value(json!({"val_temporal_unit": "milliseconds"})).unwrap();
+    assert!(CompiledSchema::with_title(&schema, Some(&config), "Model").is_err());
+}
+
+#[test]
+fn test_deserialized_numbers_round_trip() {
+    for text in [
+        "1",
+        "-5",
+        "18446744073709551616",
+        "100000000000000000000",
+        "1.5",
+        "[1.5, 18446744073709551616]",
+    ] {
+        let value: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(
+            serde_json::to_string(&value).unwrap(),
+            text.replace(", ", ","),
+            "{text}"
+        );
+    }
+    let value: Value = serde_json::from_str("18446744073709551616").unwrap();
+    assert!(matches!(value, Value::Int(pydantic_core_kernel::Int::Big(_))));
+    let value: Value = serde_json::from_str("1.5").unwrap();
+    assert_eq!(value, Value::Float(1.5));
+}
+
+/// Whether a schema loads and compiles, the way a consumer sees it.
+fn builds(schema_json: serde_json::Value) -> bool {
+    CoreSchema::from_json(schema_json)
+        .and_then(|schema| CompiledSchema::with_title(&schema, None, "Model"))
+        .is_ok()
+}
+
+#[test]
+fn test_unknown_schema_keys_are_refused() {
+    // options the kernel does not read must not be ignored
+    assert!(!builds(json!({"type": "str", "regex_engine": "python-re"})));
+    assert!(!builds(
+        json!({"type": "union", "choices": [{"type": "int"}, {"type": "str"}], "custom_error_type": "x"})
+    ));
+    assert!(!builds(
+        json!({"type": "list", "items_schema": {"type": "int", "strict": true, "fail_fast": true}})
+    ));
+    assert!(!builds(
+        json!({"type": "model", "schema": {"type": "model-fields", "fields": {}}, "config": {"hide_input_in_errors": true}})
+    ));
+    assert!(!builds(json!({"type": "decimal"})));
+    // keys that never change validation, and data that only looks like a schema
+    assert!(builds(
+        json!({"type": "int", "ref": "x", "metadata": {"anything": 1}, "serialization": {"type": "function-plain"}})
+    ));
+    assert!(builds(
+        json!({"type": "with-default", "schema": {"type": "dict"}, "default": {"type": "not-a-schema"}})
+    ));
+    assert!(builds(
+        json!({"type": "model", "schema": {"type": "model-fields", "fields": {}}, "config": {"title": "M", "ser_json_timedelta": "float"}})
+    ));
+}
+
+#[test]
+fn test_python_built_defaults() {
+    let factory_field = json!({"type": "with-default", "schema": {"type": "list"}, "default_factory": "python"});
+    // a typed dict returns its defaults as they are, so it cannot use one built in Python
+    assert!(!builds(json!({"type": "typed-dict", "fields": {
+        "items": {"type": "typed-dict-field", "schema": factory_field, "required": false}
+    }})));
+    // a model leaves a missing field out for the caller to build
+    let schema = compile(&json!({"type": "model", "schema": {"type": "model-fields", "fields": {
+        "items": {"type": "model-field", "schema": factory_field}
+    }}}));
+    assert!(schema.validate_json(b"{}").is_ok());
+}
+
+#[test]
+fn test_typed_dict_field_alias_lists_are_refused() {
+    for alias in [json!(["x", "y"]), json!([["p", 0]])] {
+        assert!(!builds(json!({"type": "typed-dict", "fields": {
+            "a": {"type": "typed-dict-field", "schema": {"type": "int"}, "validation_alias": alias}
+        }})));
+    }
+}
+
+#[test]
+fn test_typed_dict_schema_extra_behavior() {
+    // the schema's own extra_behavior wins over the config, as upstream
+    let schema = compile(&json!({"type": "typed-dict", "extra_behavior": "forbid", "fields": {
+        "a": {"type": "typed-dict-field", "schema": {"type": "int"}}
+    }}));
+    assert_eq!(
+        err_type(&first_error(&schema, br#"{"a": 1, "b": 2}"#)),
+        "extra_forbidden"
+    );
+}
+
+#[test]
+fn test_enum_uses_python_equality() {
+    // pydantic matches enum values with Python `==`
+    let ints = compile(&json!({"type": "enum", "members": [1, "b"]}));
+    for input in [&b"1"[..], b"1.0", b"true"] {
+        assert_eq!(ints.validate_json(input).unwrap(), Value::Int(1i64.into()), "{input:?}");
+    }
+    assert!(ints.validate_json(b"\"1\"").is_err());
+    assert!(ints.validate_json(b"2.5").is_err());
+    let floats = compile(&json!({"type": "enum", "members": [1.0, 2.5]}));
+    assert_eq!(floats.validate_json(b"1").unwrap(), Value::Float(1.0));
+    assert_eq!(floats.validate_json(b"true").unwrap(), Value::Float(1.0));
+    assert_eq!(floats.validate_json(b"2.5").unwrap(), Value::Float(2.5));
+    // a str enum matches like a plain one; int enums also take numeric strings, so they are refused
+    assert!(builds(json!({"type": "enum", "members": ["r"], "sub_type": "str"})));
+    assert!(!builds(json!({"type": "enum", "members": [1], "sub_type": "int"})));
+}
+
+#[test]
+fn test_big_int_serializes_as_number() {
+    let big = Value::Int(pydantic_core_kernel::Int::Big("100000000000000000000".parse().unwrap()));
+    assert_eq!(serde_json::to_string(&big).unwrap(), "100000000000000000000");
+}
+
+#[test]
+fn test_trailing_json_data() {
+    assert!(compile(&json!({"type": "int"})).validate_json(b"1 2").is_err());
+    assert!(compile(&json!({"type": "int"})).validate_json(b" 1 \n").is_ok());
 }
 
 // ---------------------------------------------------------------------------
