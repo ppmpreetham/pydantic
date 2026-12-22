@@ -294,6 +294,9 @@ pub fn truncate_repr(s: &str, limit: usize) -> String {
     }
 }
 
+/// The key serde_json's `arbitrary_precision` uses to pass a number through a map.
+const SERDE_JSON_NUMBER: &str = "$serde_json::private::Number";
+
 /// Objects up to this size find a repeated key by scanning their entries.
 const SCAN_LIMIT: usize = 16;
 
@@ -343,6 +346,10 @@ impl ObjectBuilder {
             Some(at) => self.entries[at].1 = value,
             None => self.entries.push((key.into(), value)),
         }
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
     }
 
     pub(crate) fn finish(self) -> Value {
@@ -452,8 +459,14 @@ impl<'de> serde::Deserialize<'de> for Value {
 
             fn visit_map<A: serde::de::MapAccess<'de>>(self, mut access: A) -> Result<Value, A::Error> {
                 let mut object = ObjectBuilder::with_capacity(access.size_hint().unwrap_or(0));
-                while let Some((key, value)) = access.next_entry::<String, Value>()? {
-                    object.insert(key, value);
+                while let Some(key) = access.next_key::<String>()? {
+                    // serde_json's `arbitrary_precision` passes a number as a one-entry map
+                    if object.is_empty() && key == SERDE_JSON_NUMBER {
+                        let digits: String = access.next_value()?;
+                        let number = serde_json::Number::from_string_unchecked(digits);
+                        return Ok(crate::json::serde_to_value(&serde_json::Value::Number(number)));
+                    }
+                    object.insert(key, access.next_value()?);
                 }
                 Ok(object.finish())
             }

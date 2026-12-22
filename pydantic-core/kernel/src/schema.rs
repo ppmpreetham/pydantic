@@ -35,14 +35,15 @@ pub struct TemporalConstraints {
 }
 
 impl TemporalConstraints {
-    /// The first constraint the kernel cannot check, if any. The microsecond and timestamp
-    /// handling can also come from the model config, as upstream reads it; the kernel implements
-    /// only the defaults, `truncate` and `infer`.
+    /// The first constraint the kernel cannot check, if any. The kernel implements only the
+    /// default microsecond and timestamp handling, `truncate` and `infer`. Upstream reads
+    /// `microseconds_precision` from the schema, else the config, and `val_temporal_unit` only
+    /// from the config, so a schema unit cannot vouch for the config's.
     pub fn unsupported(&self, config: Option<&CoreConfig>) -> Option<&'static str> {
         let precision = (self.microseconds_precision.as_deref())
             .or_else(|| config.and_then(|config| config.microseconds_precision.as_deref()));
-        let unit = (self.val_temporal_unit.as_deref())
-            .or_else(|| config.and_then(|config| config.val_temporal_unit.as_deref()));
+        let other_unit = |unit: Option<&str>| unit.is_some_and(|value| value != "infer");
+        let config_unit = config.and_then(|config| config.val_temporal_unit.as_deref());
         [
             ("le", self.le.is_some()),
             ("lt", self.lt.is_some()),
@@ -55,7 +56,10 @@ impl TemporalConstraints {
                 "microseconds_precision",
                 precision.is_some_and(|value| value != "truncate"),
             ),
-            ("val_temporal_unit", unit.is_some_and(|value| value != "infer")),
+            (
+                "val_temporal_unit",
+                other_unit(self.val_temporal_unit.as_deref()) || other_unit(config_unit),
+            ),
         ]
         .into_iter()
         .find_map(|(key, set)| set.then_some(key))

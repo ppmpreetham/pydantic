@@ -893,6 +893,38 @@ fn test_repeated_keys_in_deserialized_values() {
 }
 
 #[test]
+fn test_config_unit_is_checked_despite_schema_unit() {
+    // upstream reads val_temporal_unit only from the config
+    let schema: CoreSchema = serde_json::from_value(json!({"type": "datetime", "val_temporal_unit": "infer"})).unwrap();
+    let config: pydantic_core_kernel::CoreConfig =
+        serde_json::from_value(json!({"val_temporal_unit": "milliseconds"})).unwrap();
+    assert!(CompiledSchema::with_title(&schema, Some(&config), "Model").is_err());
+}
+
+#[test]
+fn test_deserialized_numbers_round_trip() {
+    for text in [
+        "1",
+        "-5",
+        "18446744073709551616",
+        "100000000000000000000",
+        "1.5",
+        "[1.5, 18446744073709551616]",
+    ] {
+        let value: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(
+            serde_json::to_string(&value).unwrap(),
+            text.replace(", ", ","),
+            "{text}"
+        );
+    }
+    let value: Value = serde_json::from_str("18446744073709551616").unwrap();
+    assert!(matches!(value, Value::Int(pydantic_core_kernel::Int::Big(_))));
+    let value: Value = serde_json::from_str("1.5").unwrap();
+    assert_eq!(value, Value::Float(1.5));
+}
+
+#[test]
 fn test_big_int_serializes_as_number() {
     let big = Value::Int(pydantic_core_kernel::Int::Big("100000000000000000000".parse().unwrap()));
     assert_eq!(serde_json::to_string(&big).unwrap(), "100000000000000000000");
