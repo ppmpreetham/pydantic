@@ -8,7 +8,7 @@ use regex::Regex;
 
 use crate::definitions::{DefinitionsBuilder, SchemaError, SchemaResult};
 use crate::error::{ErrorType, InputKind, ValError, ValLineError, ValResult, ValidationError};
-use crate::schema::{CoreConfig, CoreSchema, ExtraBehavior, TypedDictField};
+use crate::schema::{CoreConfig, CoreSchema, ExtraBehavior, TemporalConstraints, TypedDictField};
 use crate::serialize::SerializeConfig;
 use crate::state::ValidationState;
 use crate::value::Value;
@@ -386,18 +386,30 @@ pub fn build_validator(
             }
             return build_validator(schema, config, definitions);
         }
-        CoreSchema::Date { strict } => KValidator::Date(temporal::DateValidator {
-            strict: is_strict(*strict, config),
-        }),
-        CoreSchema::Time { strict } => KValidator::Time(temporal::TimeValidator {
-            strict: is_strict(*strict, config),
-        }),
-        CoreSchema::Datetime { strict } => KValidator::Datetime(temporal::DatetimeValidator {
-            strict: is_strict(*strict, config),
-        }),
-        CoreSchema::TimeDelta { strict } => KValidator::TimeDelta(temporal::TimeDeltaValidator {
-            strict: is_strict(*strict, config),
-        }),
+        CoreSchema::Date { strict, constraints } => {
+            refuse_temporal_constraints("date", constraints)?;
+            KValidator::Date(temporal::DateValidator {
+                strict: is_strict(*strict, config),
+            })
+        }
+        CoreSchema::Time { strict, constraints } => {
+            refuse_temporal_constraints("time", constraints)?;
+            KValidator::Time(temporal::TimeValidator {
+                strict: is_strict(*strict, config),
+            })
+        }
+        CoreSchema::Datetime { strict, constraints } => {
+            refuse_temporal_constraints("datetime", constraints)?;
+            KValidator::Datetime(temporal::DatetimeValidator {
+                strict: is_strict(*strict, config),
+            })
+        }
+        CoreSchema::TimeDelta { strict, constraints } => {
+            refuse_temporal_constraints("timedelta", constraints)?;
+            KValidator::TimeDelta(temporal::TimeDeltaValidator {
+                strict: is_strict(*strict, config),
+            })
+        }
         CoreSchema::FunctionBefore { .. } | CoreSchema::FunctionAfter { .. } => {
             return Err(SchemaError(
                 "function validators (function-before/function-after) require Python callables and are not \
@@ -407,6 +419,14 @@ pub fn build_validator(
         }
     };
     Ok(Arc::new(validator))
+}
+
+/// Fails the build for a temporal schema with a constraint the kernel does not check.
+fn refuse_temporal_constraints(schema_type: &str, constraints: &TemporalConstraints) -> SchemaResult<()> {
+    match constraints.unsupported() {
+        Some(key) => Err(SchemaError(format!("the kernel does not check `{key}` on `{schema_type}` schemas"))),
+        None => Ok(()),
+    }
 }
 
 fn build_typed_dict(

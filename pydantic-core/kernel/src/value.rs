@@ -89,7 +89,8 @@ pub enum Value {
     Str(String),
     Bytes(Vec<u8>),
     Array(Vec<Value>),
-    /// Insertion-ordered object; duplicate keys are preserved (jiter semantics).
+    /// Insertion-ordered object. Parsed JSON has no repeated keys: like `json.loads`, the first
+    /// position and the last value win.
     Object(Vec<(String, Value)>),
     Date(speedate::Date),
     Time(speedate::Time),
@@ -295,8 +296,8 @@ pub fn truncate_repr(s: &str, limit: usize) -> String {
 // ---------------------------------------------------------------------------
 // serde support — schemas (and error details) carry `Value` leaves, so it
 // participates in `CoreSchema`'s derive(Deserialize). Objects serialize as
-// maps (pair order preserved); temporal values use their ISO strings; bytes
-// are lossy UTF-8. Note a `Value` deserialized from JSON can only produce
+// maps (pair order preserved); big ints are JSON numbers; temporal values use
+// their ISO strings; bytes are lossy UTF-8. Note a `Value` deserialized from JSON can only produce
 // JSON-representable variants.
 // ---------------------------------------------------------------------------
 
@@ -307,7 +308,8 @@ impl serde::Serialize for Value {
             Value::Null => serializer.serialize_none(),
             Value::Bool(b) => serializer.serialize_bool(*b),
             Value::Int(Int::I64(i)) => serializer.serialize_i64(*i),
-            Value::Int(Int::Big(b)) => serializer.serialize_str(&b.to_string()),
+            // the exact digits as a JSON number, as pydantic writes a big int
+            Value::Int(Int::Big(b)) => serde_json::Number::from_string_unchecked(b.to_string()).serialize(serializer),
             Value::Float(f) => serializer.serialize_f64(*f),
             Value::Str(s) => serializer.serialize_str(s),
             Value::Bytes(b) => serializer.serialize_str(&String::from_utf8_lossy(b)),

@@ -9,6 +9,57 @@ use serde::Deserialize;
 
 use crate::value::Value;
 
+/// The constraint keys of the `date`, `time`, `datetime` and `timedelta` schemas. The kernel does
+/// not check them, so building a schema that sets one fails and the caller validates it elsewhere;
+/// ignoring them would accept values that pydantic rejects.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct TemporalConstraints {
+    #[serde(default)]
+    le: Option<serde_json::Value>,
+    #[serde(default)]
+    lt: Option<serde_json::Value>,
+    #[serde(default)]
+    ge: Option<serde_json::Value>,
+    #[serde(default)]
+    gt: Option<serde_json::Value>,
+    #[serde(default)]
+    now_op: Option<serde_json::Value>,
+    #[serde(default)]
+    now_utc_offset: Option<serde_json::Value>,
+    #[serde(default)]
+    tz_constraint: Option<serde_json::Value>,
+    #[serde(default)]
+    microseconds_precision: Option<String>,
+    #[serde(default)]
+    val_temporal_unit: Option<String>,
+}
+
+impl TemporalConstraints {
+    /// The first constraint the kernel cannot check, if any. The default microsecond and timestamp
+    /// handling (`truncate`, `infer`) is what the kernel implements.
+    pub fn unsupported(&self) -> Option<&'static str> {
+        [
+            ("le", self.le.is_some()),
+            ("lt", self.lt.is_some()),
+            ("ge", self.ge.is_some()),
+            ("gt", self.gt.is_some()),
+            ("now_op", self.now_op.is_some()),
+            ("now_utc_offset", self.now_utc_offset.is_some()),
+            ("tz_constraint", self.tz_constraint.is_some()),
+            (
+                "microseconds_precision",
+                self.microseconds_precision.as_deref().is_some_and(|v| v != "truncate"),
+            ),
+            (
+                "val_temporal_unit",
+                self.val_temporal_unit.as_deref().is_some_and(|v| v != "infer"),
+            ),
+        ]
+        .into_iter()
+        .find_map(|(key, set)| set.then_some(key))
+    }
+}
+
 /// Model-level config — mirrors the subset of `CoreConfig` the kernel's
 /// validators consume. Unknown keys (title, ser_json_*, ...) are ignored:
 /// real pydantic config dicts carry many more.
@@ -281,21 +332,29 @@ pub enum CoreSchema {
     Date {
         #[serde(default)]
         strict: Option<bool>,
+        #[serde(flatten)]
+        constraints: TemporalConstraints,
     },
     #[serde(rename = "time")]
     Time {
         #[serde(default)]
         strict: Option<bool>,
+        #[serde(flatten)]
+        constraints: TemporalConstraints,
     },
     #[serde(rename = "datetime")]
     Datetime {
         #[serde(default)]
         strict: Option<bool>,
+        #[serde(flatten)]
+        constraints: TemporalConstraints,
     },
     #[serde(rename = "timedelta")]
     TimeDelta {
         #[serde(default)]
         strict: Option<bool>,
+        #[serde(flatten)]
+        constraints: TemporalConstraints,
     },
     #[serde(rename = "function-before")]
     FunctionBefore {
@@ -525,10 +584,10 @@ impl CoreSchema {
     }
 
     pub fn date() -> CoreSchema {
-        CoreSchema::Date { strict: None }
+        CoreSchema::Date { strict: None, constraints: TemporalConstraints::default() }
     }
 
     pub fn datetime() -> CoreSchema {
-        CoreSchema::Datetime { strict: None }
+        CoreSchema::Datetime { strict: None, constraints: TemporalConstraints::default() }
     }
 }

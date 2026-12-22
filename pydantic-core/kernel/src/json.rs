@@ -1,12 +1,19 @@
 //! JSON boundary: parse via jiter (the same parser the parent crate uses, so
-//! int/float/duplicate-key/ordering semantics are identical) and convert
-//! between [`Value`] and `serde_json::Value`.
+//! int/float/ordering semantics are identical) and convert between [`Value`]
+//! and `serde_json::Value`. A repeated object key keeps its first position and
+//! its last value, as in the dict `json.loads` builds.
 
+use std::collections::hash_map::Entry;
+
+use ahash::AHashMap;
 use jiter::JsonValue;
 
 use crate::value::{Int, Value};
 
 use num_bigint::BigInt;
+
+/// Objects up to this size look for repeated keys without building an index.
+const SCAN_LIMIT: usize = 16;
 
 /// Parse JSON bytes into a [`Value`] — port of the jiter parse used by
 /// `SchemaValidator::validate_json`.
@@ -15,6 +22,8 @@ pub fn parse_json(json: &[u8]) -> Result<Value, String> {
     let value = jiter
         .next_value()
         .map_err(|e| e.to_string())?;
+    // like `validate_json`, data after the value is an error
+    jiter.finish().map_err(|e| e.to_string())?;
     jiter_to_value(&value)
 }
 
@@ -35,9 +44,25 @@ pub fn jiter_to_value(value: &JsonValue<'_>) -> Result<Value, String> {
             Value::Array(out)
         }
         JsonValue::Object(entries) => {
-            let mut out = Vec::with_capacity(entries.len());
-            for (k, v) in entries.iter() {
-                out.push((k.to_string(), jiter_to_value(v)?));
+            let mut out: Vec<(String, Value)> = Vec::with_capacity(entries.len());
+            // small objects find a repeated key by scanning, large ones through an index
+            let mut index = (entries.len() > SCAN_LIMIT).then(|| AHashMap::with_capacity(entries.len()));
+            for (key, value) in entries.iter() {
+                let value = jiter_to_value(value)?;
+                let seen = match &mut index {
+                    Some(index) => match index.entry(key.as_ref()) {
+                        Entry::Occupied(slot) => Some(*slot.get()),
+                        Entry::Vacant(slot) => {
+                            slot.insert(out.len());
+                            None
+                        }
+                    },
+                    None => out.iter().position(|(seen, _)| seen == key.as_ref()),
+                };
+                match seen {
+                    Some(at) => out[at].1 = value,
+                    None => out.push((key.to_string(), value)),
+                }
             }
             Value::Object(out)
         }
